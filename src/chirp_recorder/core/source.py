@@ -34,7 +34,9 @@ takes the map only once a later poll of the same map confirms it held past
 the interval's last sample, so an interval that straddles a break (between
 the last agreeing poll and the contradicting one) is dropped, never labelled
 with either map.  When the fresh map matches the old one, the contradicting
-poll was a lone outlier: the segments merge and nothing is dropped.
+poll was a lone outlier: the segments merge and nothing is dropped.  The
+cost: an interval no poll confirms within fit_wait_s is discarded, so a long
+status-poll outage now loses data instead of labelling it on a stale map.
 
 RTP is 32 bits and wraps.  Gap tests and first_rtp arithmetic work modulo 2**32;
 `Interval.first_rtp` stays the wrapped counter value.  Intervals sit on a grid
@@ -192,12 +194,15 @@ class _KaStream:
         rtp0 = int(rtp0) & _MASK
         self._next = (rtp0 + n) & _MASK
         gaps = getattr(quality, "batch_gaps", None) or []
+        reason = str(getattr(quality, "epoch_reason", "") or "")
+        # ka9q-python opens every stream with epoch_start (reason "start"):
+        # nothing came before it, so it breaks nothing
         if self._on_break is not None and (
-                getattr(quality, "epoch_start", False) is True
+                (getattr(quality, "epoch_start", False) is True and reason != "start")
                 or any(getattr(g.source, "value", g.source) in _BREAKS for g in gaps)):
             # a new epoch opens this batch: whatever the RTP says, the map
             # that held before it is no longer known to hold
-            self._on_break(rtp0, str(getattr(quality, "epoch_reason", "") or "epoch_start"))
+            self._on_break(rtp0, reason or "epoch_start")
         reported = [g for g in gaps
                     if getattr(g.source, "value", g.source) not in _NO_SAMPLES]
         durs = [int(g.duration_samples) for g in reported]
@@ -394,6 +399,9 @@ class RawChannelSource:
         if self._stopped.is_set():
             return
         self._last_packet_t = self._clock()
+        if self._r0 is None:            # the stream's first sample: nothing to break
+            self._align(rtp & _MASK)
+            return
         g = self._gen
         self._align(rtp & _MASK)
         if self._gen != g:
@@ -688,12 +696,15 @@ class RawChannelSource:
                     return None
             time.sleep(0.02)
 
-    def _pair_for(self, run: int, first_rtp: int,
-                  start: Optional[int] = None) -> Optional[StatusPair]:
+    def _pair_for(self, run: int, first_rtp: int, seg: _Segment) -> Optional[StatusPair]:
+        """The nearest poll at or before first_rtp that belongs to seg: after
+        its start and agreeing with its map (a poll from before a skip, even
+        one of an earlier generation, never qualifies)."""
         with self._lock:
             before = [p for p in self._run_polls.get(run, ())
                       if _s32(first_rtp - p.rtp_timesnap) >= 0
-                      and (start is None or _s32(p.rtp_timesnap - start) >= 0)]
+                      and (seg.start is None or _s32(p.rtp_timesnap - seg.start) >= 0)
+                      and _agrees(seg.map, p)]
         if not before:
             return None
         p = min(before, key=lambda q: _s32(first_rtp - q.rtp_timesnap))
@@ -701,6 +712,11 @@ class RawChannelSource:
 
     def _label(self, item) -> Optional[Interval]:
         buf, first_rtp, g = item
+        with self._lock:
+            # the queue runs in generation order: nothing older will be asked for
+            for old in [k for k in self._segs if k < g]:
+                del self._segs[old]
+            self._refused = {r for r in self._refused if r[0] >= g}
         seg = self._await_segment(g, first_rtp, (first_rtp + len(buf)) & _MASK)
         if seg is None:
             self._bump("discarded")
@@ -710,7 +726,7 @@ class RawChannelSource:
             if _s32(first_rtp - m.rtp_ref) >= self._roll_s * self.rate:
                 m = seg.map = m.rolled_forward(first_rtp)
                 self._stats["rolls"] += 1
-        pair = self._pair_for(run, first_rtp, seg.start)
+        pair = self._pair_for(run, first_rtp, seg)
         if pair is None:
             log.error("no status pair at or before rtp %d on %s; interval discarded "
                       "(a pair after it would carry the wrong age)", first_rtp,

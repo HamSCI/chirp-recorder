@@ -582,3 +582,43 @@ def test_kastream_reports_stream_interruption_as_a_break():
     ka._on_samples(_batch(640),
                    _q(1_000, 0, [_gap(GapSource.STREAM_INTERRUPTION, 0, 0)]))
     assert calls[0][:2] == ("break", 1_000) and calls[1] == ("pkt", 1_000, 640)
+
+
+def test_stream_start_epoch_is_no_break(fake_radiod, caplog):
+    # ka9q-python marks the first delivery of every stream epoch_start=True,
+    # epoch_reason "start": no break, no ERROR, generation 0 keeps its map
+    from chirp_recorder.core.source import _KaStream
+    caplog.set_level(logging.ERROR)
+    src = fake_radiod(rate=64_000, interval_s=1.0).source
+    ka = _KaStream(None, src._on_packet, src._on_lost, on_break=src._on_break,
+                   _stream_cls=_Cls)
+    q = _q(0, 0)
+    q.epoch_start, q.epoch_reason = True, "start"
+    ka._on_samples(_batch(640), q)
+    q2 = _q(640, 640)
+    q2.epoch_start, q2.epoch_reason = False, None
+    ka._on_samples(_batch(640), q2)
+    assert src._gen == 0 and src.stats["stream_breaks"] == 0
+    assert src.stats["discarded"] == 0 and caplog.records == []
+    assert src._filled == 1280
+
+
+def test_pair_never_comes_from_before_a_skip(fake_radiod):
+    # generation 1 opens after a gap (segment start None) on a map stepped by
+    # a skip; a nearer run poll from before the skip must not be its pair
+    import collections
+    from chirp_recorder.core.source import _Segment
+    from hamsci_dsp.counter_map import CounterMap, CounterPoll
+    src = fake_radiod(rate=64_000, interval_s=1.0).source
+
+    def poll(rtp, skipped):
+        inp = _old_map(rtp) + (SKIP_IN if skipped else 0)
+        return CounterPoll(rtp_timesnap=rtp, input_samples=inp, filter_blocksize=129_600,
+                           input_samprate=IN, output_samprate=64_000,
+                           gps_time_ns=10**18 + rtp)
+    new = [poll(r, True) for r in (300_800, 307_200, 313_600)]
+    m = CounterMap.from_polls(new, min_agree=3)
+    seg = _Segment(start=None, map=m, run=0, confirmed=313_600)
+    src._run_polls[0] = collections.deque([*new, poll(318_400, False)])  # before the skip
+    pair = src._pair_for(0, 320_000, seg)
+    assert pair.rtp_timesnap == 313_600
