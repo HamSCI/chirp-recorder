@@ -206,9 +206,11 @@ def test_superseded_generation_without_a_map_is_discarded(fake_radiod, caplog):
     src = fake_radiod(rate=64_000, interval_s=1.0, drop_packets_at_rtp=[96_000],
                       restart_at_rtp=300_000, poll_every=0)
     got = src.take_all()
-    assert [i.first_rtp for i in got] == [0]
+    # interval 0 is gen 0's, but no poll after it confirms gen 0's map held
+    # through it, and gen 1 never fits a map to compare: it goes too
+    assert [i.first_rtp for i in got] == []
     assert src.stats["epochs"] == 1
-    # gen 0: intervals 0 (delivered); gen 1: 128k, 192k (superseded) and the
+    # gen 0: interval 0 (unconfirmed); gen 1: 128k, 192k (superseded) and the
     # restart's partial (counted at the restart); gen 2 waits then is refused
     assert src.stats["discarded"] >= 6
     assert any("superseded" in r.getMessage() for r in caplog.records)
@@ -224,7 +226,9 @@ def test_restart_re_ensures_the_channel(fake_radiod):
 
 
 def test_silence_re_ensures_the_channel(fake_radiod):
-    src = fake_radiod(rate=64_000, interval_s=1.0, poll_every=0)
+    # polls run during the stream: an interval is labelled only once a later
+    # poll confirms its map, and this test's clock never moves on its own
+    src = fake_radiod(rate=64_000, interval_s=1.0, poll_every=2)
     import time
     now = [time.monotonic()]
     src.source._clock = lambda: now[0]
@@ -480,3 +484,101 @@ def test_kastream_run_shorter_than_its_report_condemns_the_batch():
     ka._on_samples(_batch(500, (200, 30)),
                    _q(4_000, 0, [_gap(GapSource.NETWORK_LOSS, 200, 100)]))
     assert calls == [("lost", 4_000, 500, (100,))]
+
+
+# --- counter-map breaks: radiod loses time while RTP runs on -----------------
+# 64 kS/s from 129.6 MS/s: 64 output samples and 129 600 input samples per
+# block, 2025 input samples per output sample.  A skip of 160 blocks is 160 ms.
+
+SKIP_IN = 160 * 129_600
+
+
+def _old_map(rtp):
+    return 1_000_000_000 + rtp * 2025
+
+
+def test_contradicting_poll_is_a_break_refit_and_straddler_dropped(fake_radiod, caplog):
+    caplog.set_level(logging.WARNING)
+    src = fake_radiod(rate=64_000, interval_s=1.0, skip_at_rtp=300_000, skip_blocks=160)
+    got = {i.first_rtp: i for i in src.take_all()}
+    # before the break: the old map; across it: dropped; after it: the new map
+    for f in (0, 64_000, 128_000, 192_000):
+        assert got[f].first_input_index == _old_map(f)
+    assert 256_000 not in got
+    for f in (320_000, 384_000):
+        assert got[f].first_input_index == _old_map(f) + SKIP_IN
+        assert s32(f - got[f].status_pair.rtp_timesnap) >= 0
+        assert got[f].status_pair.rtp_timesnap >= 300_000      # a pair from after it
+    assert len({i.input_epoch_gps_s for i in got.values()}) == 1
+    st = src.stats
+    assert st["breaks"] == 1 and st["break_dropped"] == 1 and st["outlier_polls"] == 0
+    msgs = [r.getMessage() for r in caplog.records]
+    assert sum("broke" in m for m in msgs) == 1                # one line per break
+    assert not any("contradicts" in m for m in msgs)           # none per poll
+    assert any("+20736000 input samples (+160.000 ms)" in m for m in msgs)
+
+
+def test_lone_contradicting_poll_changes_nothing(fake_radiod):
+    # a single poll a block off, the rest agree: no break, nothing dropped
+    src = fake_radiod(rate=64_000, interval_s=1.0, torn_poll_at_rtp=300_000)
+    got = src.take_all()
+    assert [i.first_rtp for i in got][:7] == [k * 64_000 for k in range(7)]
+    for i in got:
+        assert i.first_input_index == _old_map(i.first_rtp)
+    st = src.stats
+    assert st["breaks"] == 0 and st["break_dropped"] == 0 and st["outlier_polls"] == 1
+
+
+def test_half_sample_rounding_is_no_break(fake_radiod):
+    # 128 kS/s: the map lands on half input samples, within tolerance
+    src = fake_radiod(rate=128_000, interval_s=0.5)
+    got = src.take_all()
+    assert len(got) >= 10
+    assert src.stats["breaks"] == 0 and src.stats["outlier_polls"] == 0
+
+
+def test_interval_waits_for_a_poll_past_its_end(fake_radiod):
+    # the last interval of the recording has no poll after it: never labelled
+    src = fake_radiod(rate=64_000, interval_s=1.0)
+    got = src.take_all()
+    assert [i.first_rtp for i in got] == [k * 64_000 for k in range(7)]   # not 448 000
+
+
+def test_stream_break_with_contiguous_rtp_refits_and_drops_its_interval(fake_radiod, caplog):
+    caplog.set_level(logging.ERROR)
+    src = fake_radiod(rate=64_000, interval_s=1.0, break_at_rtp=300_800)
+    got = {i.first_rtp: i for i in src.take_all()}
+    assert 256_000 not in got
+    assert {0, 64_000, 128_000, 192_000, 320_000, 384_000} <= set(got)
+    for f, iv in got.items():
+        assert iv.first_input_index == _old_map(f)
+    assert src.stats["stream_breaks"] == 1 and src.stats["discarded"] >= 1
+    assert "stream break" in caplog.text
+
+
+def _ka_breaks(calls):
+    from chirp_recorder.core.source import _KaStream
+    return _KaStream(None, lambda r, s: calls.append(("pkt", r, len(s))),
+                     lambda r, n, d: calls.append(("lost", r, n, tuple(d))),
+                     on_break=lambda r, why: calls.append(("break", r, why)),
+                     _stream_cls=_Cls)
+
+
+def test_kastream_reports_epoch_start_as_a_break():
+    calls = []
+    ka = _ka_breaks(calls)
+    q = _q(1_000, 0)
+    q.epoch_start, q.epoch_reason = True, "gap_too_long"
+    ka._on_samples(_batch(640), q)
+    assert calls == [("break", 1_000, "gap_too_long"), ("pkt", 1_000, 640)]
+    calls.clear()
+    ka._on_samples(_batch(640), _q(1_640, 640))                # an ordinary batch
+    assert calls == [("pkt", 1_640, 640)]
+
+
+def test_kastream_reports_stream_interruption_as_a_break():
+    calls = []
+    ka = _ka_breaks(calls)
+    ka._on_samples(_batch(640),
+                   _q(1_000, 0, [_gap(GapSource.STREAM_INTERRUPTION, 0, 0)]))
+    assert calls[0][:2] == ("break", 1_000) and calls[1] == ("pkt", 1_000, 640)

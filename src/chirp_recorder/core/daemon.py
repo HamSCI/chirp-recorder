@@ -403,10 +403,10 @@ class Daemon:
 
     def timing_authority_applied(self) -> Optional[dict]:
         """The CLIENT-CONTRACT section 3 block: populated when every channel that
-        has labelled an interval used a corrected label (T6 or authority),
+        has labelled an interval used a corrected label (T6),
         else None (a mixed state reads null, never an average)."""
         labelled = [w for w in self._workers if w.stats["delay_basis"] is not None]
-        if not labelled or any(w.stats["delay_basis"] not in ("t6", "authority")
+        if not labelled or any(w.stats["delay_basis"] != "t6"
                                for w in labelled):
             return None
         bases = sorted({w.stats["delay_basis"] for w in labelled})

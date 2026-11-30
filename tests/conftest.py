@@ -24,7 +24,8 @@ class FakeRadiod:
                  olen=None, drop_packets_at_rtp=(), restart_at_rtp=None,
                  restart_base=5_000_000, start_rtp=0, total_s=8.0,
                  queue_max=1000, roll_s=3600.0, poll_every=2,
-                 fit_wait_s=0.3):
+                 fit_wait_s=0.3, skip_at_rtp=None, skip_blocks=0,
+                 torn_poll_at_rtp=None, break_at_rtp=None):
         self.rate = rate
         self.input_rate = input_rate
         self.olen = olen or max(1, rate // 1000)          # output samples per block
@@ -33,6 +34,13 @@ class FakeRadiod:
         assert self.ilen * rate == self.olen * input_rate
         self.packet = rate // 20
         self.drops = {d & MASK for d in drop_packets_at_rtp}
+        # radiod's channel filter skips `skip_blocks` input blocks at run-0
+        # RTP `skip_at_rtp`: RTP stays contiguous, INPUT_SAMPLES (and time) jump
+        self.skip_at, self.skip_blocks = skip_at_rtp, skip_blocks
+        # the first poll at or after this RTP reads one block off (a torn read)
+        self.torn_at = torn_poll_at_rtp
+        # the stream reports a break (new epoch, RTP contiguous) at this RTP
+        self.break_at = break_at_rtp
         self.restart_at = restart_at_rtp
         self.total = int(total_s * rate)
         # runs: base rtp, input index at that rtp, epoch (gps_s - input/f_in)
@@ -74,6 +82,13 @@ class FakeRadiod:
         run = self.runs[self.current_run]
         blocks = self.run_pos // self.olen
         inp = run["input0"] + blocks * self.ilen
+        if (self.current_run == 0 and self.skip_at is not None
+                and blocks * self.olen >= self.skip_at - run["base"]):
+            inp += self.skip_blocks * self.ilen
+        if (self.current_run == 0 and self.torn_at is not None
+                and blocks * self.olen >= self.torn_at - run["base"]):
+            self.torn_at = None
+            inp += self.ilen
         gps_ns = round((run["epoch"] + inp / self.input_rate) * 1e9)
         return SimpleNamespace(
             gps_time=gps_ns, rtp_timesnap=(run["base"] + blocks * self.olen) & MASK,
@@ -81,7 +96,7 @@ class FakeRadiod:
             filter_blocksize=self.ilen, output_samprate=self.rate)
 
     # --- stream ----------------------------------------------------------
-    def _factory(self, channel_info, on_packet, on_lost):
+    def _factory(self, channel_info, on_packet, on_lost, on_break=None):
         outer = self
 
         class _Stream:
@@ -100,6 +115,8 @@ class FakeRadiod:
                     npk += 1
                     rtp = (outer.runs[run]["base"] + outer.run_pos) & MASK
                     n = min(outer.packet, outer.total - pos)
+                    if outer.break_at is not None and rtp == outer.break_at:
+                        on_break(rtp, "test")
                     if rtp not in outer.drops:
                         # sample value = position within its run
                         s = (np.arange(n) + outer.run_pos).astype(np.float32).astype(np.complex64)
@@ -147,7 +164,6 @@ def fake_radiod():
 
 # --- timing fixtures (Task 11); every value is made up -----------------------
 import json  # noqa: E402
-from types import SimpleNamespace as _NS  # noqa: E402
 
 from chirp_recorder.core.source import Interval, StatusPair  # noqa: E402
 
@@ -210,14 +226,6 @@ def interval():
 @pytest.fixture
 def interval_from_new_run():
     return make_interval(epoch=EPOCH_S + 500.0)
-
-
-@pytest.fixture
-def fake_auth():
-    """A stand-in AuthorityReader: read() returns a snapshot that reads usable."""
-    snap = _NS(offset_usable=True, rtp_to_utc_offset_ns=-1_234_567, t_level_active="T3",
-               sigma_ns=2_500)
-    return _NS(sigma_ns=2_500, snapshot=snap, read=lambda: snap)
 
 
 # --- synthetic chirps (Task 12) ----------------------------------------------

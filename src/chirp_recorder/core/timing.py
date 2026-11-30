@@ -5,14 +5,17 @@
   t6         the T6 anchor file projects the interval's input index to UTC
              nanoseconds.  It applies only when the file reads fresh, names
              this radiod, and belongs to the interval's run.
-  authority  radiod's own RTP-to-GPS arithmetic plus hf-timestd's published
-             RTP-to-UTC offset, as codar-sounder's acquire_anchor_utc applies it.
-  radiod     radiod's arithmetic alone, when no authority offset is usable.
+  radiod     radiod's own RTP-to-GPS arithmetic through the interval's own
+             status pair, when T6 does not apply.  Untimed: it carries the
+             null provenance block, no T6 origin, and names itself in
+             `engineering` (`delay_basis`, `t_level` None, `chain_delay_ns`;
+             `authority_sigma_ns` stays, always empty, to keep the row shape).
 
-Only a T6 label carries the T6 provenance block.  The other two carry the
-null block, which keeps offsets T6-only, and name themselves in
-`engineering` (`delay_basis`, `t_level`, and for them `authority_sigma_ns`
-and `chain_delay_ns`).
+No label adds hf-timestd's published RTP-to-UTC offset.  hf-timestd measures
+that offset against its own channel's live (GPS_TIME, RTP_TIMESNAP) pair;
+added to this channel's pair it mixes two pairs, the sum that scattered
+codar-sounder's labels (one-sided spikes to -300 ms).  The "authority"
+basis that applied it is gone.
 
 `label()` stays pure: it reads the interval's frozen StatusPair, never a
 channel or the network.  The host clock only judges the anchor file's age.
@@ -50,7 +53,7 @@ SAME_RUN_TOL_S = 2.0
 @dataclass(frozen=True)
 class Label:
     utc_ns: int
-    delay_basis: str            # "t6" | "authority" | "radiod"
+    delay_basis: str            # "t6" | "radiod"
     t_level: Optional[str]
     provenance: dict
     engineering: dict
@@ -122,15 +125,13 @@ def _radiod_utc_ns(iv: Interval) -> int:
 
 class Tie:
     def __init__(self, *, radiod_status: str, anchor_path: Path = ANCHOR_PATH,
-                 authority=None, chain_delay_ns: Optional[int] = None,
+                 chain_delay_ns: Optional[int] = None,
                  clock_ns=time.time_ns):
         self.radiod_status = radiod_status
         self.anchor_path = Path(anchor_path)
-        self.authority = authority
         self.chain_delay_ns = chain_delay_ns
         self.clock_ns = clock_ns
         self._state: dict = {}          # channel -> last T6 verdict
-        self._auth_failed = False
 
     def _note(self, iv: Interval, state, msg: str = "", *args) -> None:
         """Log INFO when a channel's T6 verdict changes; say nothing otherwise."""
@@ -169,25 +170,7 @@ class Tie:
             self._note(iv, ("noanchor",),
                        "channel %s: no fresh T6 anchor; not using T6", iv.channel)
 
-        base = _radiod_utc_ns(iv)
-        snap = None
-        if self.authority is not None:
-            try:
-                snap = self.authority.read()
-                if self._auth_failed:
-                    log.info("authority read works again")
-                self._auth_failed = False
-            except Exception as exc:  # noqa: BLE001 - never crash the audio path
-                if not self._auth_failed:
-                    log.warning("authority read failed: %s", exc)
-                self._auth_failed = True
-        if snap is not None and snap.offset_usable:
-            eng = {"delay_basis": "authority", "t_level": snap.t_level_active,
-                   "authority_sigma_ns": snap.sigma_ns, "chain_delay_ns": self.chain_delay_ns}
-            return Label(utc_ns=base + int(snap.rtp_to_utc_offset_ns), delay_basis="authority",
-                         t_level=snap.t_level_active, provenance=provenance(None),
-                         engineering=eng)
         eng = {"delay_basis": "radiod", "t_level": None,
                "authority_sigma_ns": None, "chain_delay_ns": self.chain_delay_ns}
-        return Label(utc_ns=base, delay_basis="radiod", t_level=None,
+        return Label(utc_ns=_radiod_utc_ns(iv), delay_basis="radiod", t_level=None,
                      provenance=provenance(None), engineering=eng)

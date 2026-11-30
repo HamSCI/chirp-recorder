@@ -20,7 +20,21 @@ Lessons of codar-sounder's 11-18 fixes (58d9e08, 344457b, 7a06713):
   input index), never "anchor + count * length".
 * Any gap discards the interval it falls in.  After any RTP discontinuity the
   map is fitted again; a map from another radiod run starts a new epoch, and
-  no interval projects across epochs.
+  no interval projects across epochs.  A break ka9q-python reports with RTP
+  still contiguous (epoch_start, STREAM_INTERRUPTION) counts as a gap of no
+  samples: it discards the interval it falls in and the map is fitted again.
+
+Radiod can also lose time while a channel's RTP runs on contiguously: a
+channel filter that falls behind skips input blocks and emits nothing for
+them.  The channel's status then shows RTP_TIMESNAP against INPUT_SAMPLES
+moved by whole blocks.  A status poll that contradicts its generation's map
+is a break, not a bad poll: the generation opens a new segment at that
+poll's RTP and fits a fresh map from the polls that follow.  An interval
+takes the map only once a later poll of the same map confirms it held past
+the interval's last sample, so an interval that straddles a break (between
+the last agreeing poll and the contradicting one) is dropped, never labelled
+with either map.  When the fresh map matches the old one, the contradicting
+poll was a lone outlier: the segments merge and nothing is dropped.
 
 RTP is 32 bits and wraps.  Gap tests and first_rtp arithmetic work modulo 2**32;
 `Interval.first_rtp` stays the wrapped counter value.  Intervals sit on a grid
@@ -36,7 +50,7 @@ import logging
 import queue
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterator, Optional
 
 import numpy as np
@@ -103,6 +117,24 @@ def _poll_from_reply(reply, output_samprate: int) -> Optional[CounterPoll]:
 
 _NO_SAMPLES = {"empty_payload", "stream_start",   # gap reports that insert no zeros
                "stream_interruption"}
+_BREAKS = {"stream_interruption"}                  # gap reports that open a new epoch
+MAP_TOL_SAMPLES = 0.5   # a poll this far (input samples) from its map contradicts it
+
+
+def _agrees(m: CounterMap, p: CounterPoll) -> bool:
+    return abs(m.input_index(p.rtp_timesnap) - p.input_samples) <= MAP_TOL_SAMPLES
+
+
+@dataclass
+class _Segment:
+    """A stretch of one generation over which one CounterMap holds.  Each
+    generation starts with one; each break opens the next at the RTP of the
+    poll that saw it."""
+    start: Optional[int]                   # first RTP it covers; None: the generation's start
+    pending: list = field(default_factory=list)   # polls awaiting a fit
+    map: Optional[CounterMap] = None
+    run: Optional[int] = None
+    confirmed: Optional[int] = None        # RTP of the latest poll that agreed with map
 
 
 class _KaStream:
@@ -126,11 +158,12 @@ class _KaStream:
     logged as an ERROR and passed to on_lost when its place is known.
     """
 
-    def __init__(self, channel_info, on_packet, on_lost, _stream_cls=None,
+    def __init__(self, channel_info, on_packet, on_lost, on_break=None, _stream_cls=None,
                  min_zero_run: int = 64):
         if _stream_cls is None:
             from ka9q.stream import RadiodStream as _stream_cls
         self._on_packet, self._on_lost = on_packet, on_lost
+        self._on_break = on_break
         self._min_zero_run = int(min_zero_run)
         self._next: Optional[int] = None
         self._stream = _stream_cls(channel=channel_info, on_samples=self._on_samples)
@@ -158,7 +191,14 @@ class _KaStream:
             return
         rtp0 = int(rtp0) & _MASK
         self._next = (rtp0 + n) & _MASK
-        reported = [g for g in (getattr(quality, "batch_gaps", None) or [])
+        gaps = getattr(quality, "batch_gaps", None) or []
+        if self._on_break is not None and (
+                getattr(quality, "epoch_start", False) is True
+                or any(getattr(g.source, "value", g.source) in _BREAKS for g in gaps)):
+            # a new epoch opens this batch: whatever the RTP says, the map
+            # that held before it is no longer known to hold
+            self._on_break(rtp0, str(getattr(quality, "epoch_reason", "") or "epoch_start"))
+        reported = [g for g in gaps
                     if getattr(g.source, "value", g.source) not in _NO_SAMPLES]
         durs = [int(g.duration_samples) for g in reported]
         # a report may name a fill shorter than min_zero_run (the last fragment
@@ -234,19 +274,20 @@ class RawChannelSource:
         self._lock = threading.RLock()
         self._stats = {"gaps": 0, "restarts": 0, "discarded": 0, "epochs": 0,
                        "delivered": 0, "queue_full": 0, "rolls": 0,
-                       "rejected_polls": 0}
+                       "rejected_polls": 0, "breaks": 0, "break_dropped": 0,
+                       "outlier_polls": 0, "stream_breaks": 0}
         # assembly state, owned by the stream callback
         self._gen = 0
         self._expected_rtp: Optional[int] = None
         self._last_packet_t = clock()
         self._reset_grid(None)
-        # polling state (lock): per-generation pending polls, fitted maps, runs
-        self._pending: dict[int, list[CounterPoll]] = {}
-        self._gen_info: dict[int, tuple[CounterMap, int]] = {}
+        # polling state (lock): per-generation segments (pending polls, fitted
+        # map, run, latest confirming poll), and each run's agreeing polls
+        self._segs: dict[int, list[_Segment]] = {}
         self._run_polls: dict[int, "collections.deque[CounterPoll]"] = {}
         self._last_fit: Optional[tuple[CounterMap, int]] = None
         self._runs = 0
-        self._refused: set[int] = set()
+        self._refused: set[tuple[int, int]] = set()    # (generation, segment)
         self._ssrc: Optional[int] = None
         self._ensure_kwargs: dict = {}
         self._need_ensure = False
@@ -346,6 +387,24 @@ class RawChannelSource:
         self._discard_span(n)
         self._bump_gen()
 
+    def _on_break(self, rtp: int, reason: str = "") -> None:
+        """The stream reports a break (a new epoch) at `rtp`.  An RTP jump
+        there is handled as a gap or a restart; with RTP contiguous it is a
+        gap of no samples: the interval it falls in goes, the map is refitted."""
+        if self._stopped.is_set():
+            return
+        self._last_packet_t = self._clock()
+        g = self._gen
+        self._align(rtp & _MASK)
+        if self._gen != g:
+            return
+        log.error("stream break on %s at rtp %d (%s) with RTP contiguous: the "
+                  "interval it falls in is discarded and the counter map is fitted "
+                  "again", self.plan.name, rtp, reason or "new epoch")
+        self._bump("stream_breaks")
+        self._discard_span(0)
+        self._bump_gen()
+
     def _bump_gen(self) -> None:
         self._gen += 1
 
@@ -439,10 +498,10 @@ class RawChannelSource:
     def poll_once(self) -> None:
         """One status poll, filed under the generation live while it ran.
 
-        Refused when a discontinuity fell during it, when its RTP is far from
-        the stream's (another radiod run), or when its generation already has a
-        map that it contradicts.  First re-ensures the channel after a restart
-        or a silence."""
+        Refused when a discontinuity fell during it, or when its RTP is far
+        from the stream's (another radiod run).  One that contradicts its
+        generation's map opens a break (see _attach).  First re-ensures the
+        channel after a restart or a silence."""
         if self._stopped.is_set():
             return
         try:
@@ -473,24 +532,28 @@ class RawChannelSource:
             except Exception as exc:  # noqa: BLE001
                 log.warning("lifetime refresh of %s failed: %s", self.plan.name, exc)
 
+    def _fitted(self, g: int) -> bool:
+        segs = self._segs.get(g)
+        return bool(segs) and segs[-1].map is not None
+
     def _attach(self, g: int, p: CounterPoll) -> None:
         with self._lock:
-            info = self._gen_info.get(g)
-            if info is not None:
-                m, run = info
-                if abs(m.input_index(p.rtp_timesnap) - p.input_samples) > 0.5:
-                    self._stats["rejected_polls"] += 1
-                    log.warning("status poll of %s contradicts generation %d's map; "
-                                "refused", self.plan.name, g)
+            segs = self._segs.setdefault(g, [_Segment(start=None)])
+            seg = segs[-1]
+            if seg.map is not None:
+                if _agrees(seg.map, p):
+                    self._run_polls[seg.run].append(p)
+                    if seg.confirmed is None or _s32(p.rtp_timesnap - seg.confirmed) > 0:
+                        seg.confirmed = p.rtp_timesnap
                     return
-                self._run_polls[run].append(p)
+                # a break: the map no longer holds from here; fit afresh
+                segs.append(_Segment(start=p.rtp_timesnap, pending=[p]))
                 return
-            pend = self._pending.setdefault(g, [])
-            pend.append(p)
-            del pend[:-16]
-            if len(pend) < self.POLLS:
+            seg.pending.append(p)
+            del seg.pending[:-16]
+            if len(seg.pending) < self.POLLS:
                 return
-            m = CounterMap.from_polls(pend, min_agree=3)
+            m = CounterMap.from_polls(seg.pending, min_agree=3)
             if m is None:
                 return
             prev = self._last_fit
@@ -506,50 +569,131 @@ class RawChannelSource:
                     log.error("new radiod run on %s (epoch %.3f s -> %.3f s): new "
                               "epoch, nothing projects across it", self.plan.name,
                               prev[0].input_epoch_gps_s, m.input_epoch_gps_s)
-            self._gen_info[g] = (m, run)
+            agree = [q for q in seg.pending if _agrees(m, q)]
+            seg.map, seg.run, seg.pending = m, run, []
             self._last_fit = (m, run)
-            self._run_polls[run].extend(
-                q for q in pend if abs(m.input_index(q.rtp_timesnap) - q.input_samples) <= 0.5)
-            for old in [k for k in self._pending if k <= g]:
-                del self._pending[old]
+            self._run_polls[run].extend(agree)
+            for q in agree:
+                if seg.confirmed is None or _s32(q.rtp_timesnap - seg.confirmed) > 0:
+                    seg.confirmed = q.rtp_timesnap
+            if len(segs) > 1:
+                self._resolve_break(g, segs)
+            for old in [k for k in self._segs if k < g]:
+                for s_ in self._segs[old]:
+                    s_.pending = []
+
+    def _resolve_break(self, g: int, segs: list) -> None:
+        """The segment after a break has its map.  Equal to the one before:
+        the contradicting poll stood alone, so merge.  Otherwise the map
+        stepped: count the break, once."""
+        old, new = segs[-2], segs[-1]
+        at = new.map.rtp_ref
+        step = new.map.input_index(at) - old.map.input_index(at)
+        if new.run == old.run and abs(step) <= MAP_TOL_SAMPLES:
+            old.confirmed = new.confirmed
+            segs.pop()
+            self._stats["outlier_polls"] += 1
+            log.warning("one status poll of %s at rtp %d contradicted generation %d's "
+                        "counter map; the polls after it agree with that map, so "
+                        "nothing changed", self.plan.name, new.start, g)
+            return
+        self._stats["breaks"] += 1
+        log.error("counter map of %s broke in generation %d between rtp %s and %d: "
+                  "%+.0f input samples (%+.3f ms) with RTP contiguous (radiod lost "
+                  "time on this channel); intervals across it are dropped, those "
+                  "after it take the refitted map", self.plan.name, g, old.confirmed,
+                  new.start, step, step * 1e3 / new.map.input_samprate)
 
     def _poll_loop(self) -> None:
         while not self._stopped.is_set():
             self.poll_once()
             with self._lock:
-                fitted = self._gen in self._gen_info
+                fitted = self._fitted(self._gen)
             self._stopped.wait(self._poll_period_s if fitted else self.BURST_SPACING_S)
 
     # --- labelling (consumer thread) ---------------------------------------
 
-    def _await_map(self, g: int) -> Optional[tuple[CounterMap, int]]:
+    def _verdict(self, g: int, first: int, end: int):
+        """Where the interval [first, end) of generation g stands (lock held):
+        ("ok", segment), ("drop", why), ("map", i) while segment i awaits its
+        map, or ("confirm", None) while no poll yet shows its map held to end."""
+        segs = self._segs.get(g)
+        if not segs:
+            return ("map", 0)
+        i = len(segs) - 1
+        while i > 0 and _s32(first - segs[i].start) < 0:
+            i -= 1
+        seg = segs[i]
+        if seg.map is None:
+            return ("map", i)
+        if seg.confirmed is not None and _s32(seg.confirmed - end) >= 0:
+            return ("ok", seg)
+        if i + 1 < len(segs):
+            # a break follows: wait while it may yet prove a lone outlier
+            return ("drop", "break") if segs[i + 1].map is not None else ("confirm", None)
+        if self._gen > g:
+            # no poll of g comes after the gap that closed it; the next
+            # generation's map confirms this one if it is the same map
+            for h in sorted(k for k in self._segs if k > g):
+                first_seg = self._segs[h][0]
+                if first_seg.map is None:
+                    if self._gen > h:
+                        continue
+                    return ("confirm", None)
+                if (first_seg.run == seg.run and abs(first_seg.map.input_index(end)
+                                                     - seg.map.input_index(end))
+                        <= MAP_TOL_SAMPLES):
+                    return ("ok", seg)
+                return ("drop", "unconfirmed")
+        return ("confirm", None)
+
+    def _await_segment(self, g: int, first: int, end: int) -> Optional[_Segment]:
         deadline = self._clock() + self._fit_wait_s
         while True:
             with self._lock:
-                info = self._gen_info.get(g)
-                if info is not None:
-                    return info
-                if g in self._refused:
+                kind, what = self._verdict(g, first, end)
+                if kind == "ok":
+                    return what
+                if kind == "drop":
+                    if what == "break":
+                        self._stats["break_dropped"] += 1
+                        log.error("interval at rtp %d of %s straddles a break in its "
+                                  "counter map; discarded, labelled with neither map",
+                                  first, self.plan.name)
+                    else:
+                        log.error("interval at rtp %d of %s: no poll confirms its counter "
+                                  "map past its end, and the map after the gap differs; "
+                                  "discarded", first, self.plan.name)
                     return None
-                if self._gen > g:
-                    log.error("generation %d of %s was superseded before a counter "
-                              "map existed; its interval is discarded, never "
-                              "stamped with another run's map", g, self.plan.name)
-                    return None
+                if kind == "map":
+                    if (g, what) in self._refused:
+                        return None
+                    if self._gen > g:
+                        log.error("generation %d of %s was superseded before a counter "
+                                  "map existed; its interval is discarded, never "
+                                  "stamped with another run's map", g, self.plan.name)
+                        return None
                 if self._stopped.is_set():
                     return None
                 if self._clock() >= deadline:
-                    self._refused.add(g)
-                    log.error("no counter map for generation %d of %s after %.0f s; "
-                              "its intervals are discarded", g, self.plan.name,
-                              self._fit_wait_s)
+                    if kind == "map":
+                        self._refused.add((g, what))
+                        log.error("no counter map for generation %d of %s after %.0f s; "
+                                  "its intervals are discarded", g, self.plan.name,
+                                  self._fit_wait_s)
+                    else:
+                        log.error("no status poll confirmed the counter map of %s past "
+                                  "rtp %d within %.0f s; interval discarded",
+                                  self.plan.name, end, self._fit_wait_s)
                     return None
             time.sleep(0.02)
 
-    def _pair_for(self, run: int, first_rtp: int) -> Optional[StatusPair]:
+    def _pair_for(self, run: int, first_rtp: int,
+                  start: Optional[int] = None) -> Optional[StatusPair]:
         with self._lock:
             before = [p for p in self._run_polls.get(run, ())
-                      if _s32(first_rtp - p.rtp_timesnap) >= 0]
+                      if _s32(first_rtp - p.rtp_timesnap) >= 0
+                      and (start is None or _s32(p.rtp_timesnap - start) >= 0)]
         if not before:
             return None
         p = min(before, key=lambda q: _s32(first_rtp - q.rtp_timesnap))
@@ -557,17 +701,16 @@ class RawChannelSource:
 
     def _label(self, item) -> Optional[Interval]:
         buf, first_rtp, g = item
-        info = self._await_map(g)
-        if info is None:
+        seg = self._await_segment(g, first_rtp, (first_rtp + len(buf)) & _MASK)
+        if seg is None:
             self._bump("discarded")
             return None
-        m, run = info
-        if _s32(first_rtp - m.rtp_ref) >= self._roll_s * self.rate:
-            m = m.rolled_forward(first_rtp)
-            with self._lock:
-                self._gen_info[g] = (m, run)
+        with self._lock:
+            m, run = seg.map, seg.run
+            if _s32(first_rtp - m.rtp_ref) >= self._roll_s * self.rate:
+                m = seg.map = m.rolled_forward(first_rtp)
                 self._stats["rolls"] += 1
-        pair = self._pair_for(run, first_rtp)
+        pair = self._pair_for(run, first_rtp, seg.start)
         if pair is None:
             log.error("no status pair at or before rtp %d on %s; interval discarded "
                       "(a pair after it would carry the wrong age)", first_rtp,
@@ -596,16 +739,17 @@ class RawChannelSource:
             info = self._control.ensure_channel(**self._ensure_kwargs)
             self._ssrc = info.ssrc          # what ensure_channel returns, never computed
             for i in range(self.FIT_ATTEMPTS * self.POLLS):
-                if 0 in self._gen_info:
+                if self._fitted(0):
                     break
                 if i and self._poll_spacing_s:
                     time.sleep(self._poll_spacing_s)
                 self.poll_once()
-            if 0 not in self._gen_info:
+            if not self._fitted(0):
                 raise RuntimeError(f"no counter map for {self.plan.name}: status "
                                    "polls never agreed")
             self._last_packet_t = self._clock()
-            self._stream = self._stream_factory(info, self._on_packet, self._on_lost)
+            self._stream = self._stream_factory(info, self._on_packet, self._on_lost,
+                                                self._on_break)
             self._started = True
             if self._poll_period_s is not None:
                 self._poller = threading.Thread(target=self._poll_loop, daemon=True,

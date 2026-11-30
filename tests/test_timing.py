@@ -1,7 +1,6 @@
 import dataclasses
 import json
 import logging
-from types import SimpleNamespace
 
 from chirp_recorder.core.timing import Label, Tie, chain_delay_from_env, normalise_status
 from chirp_recorder.core.source import StatusPair
@@ -34,20 +33,20 @@ def test_t6_label_projects_from_the_anchor(anchor_file, interval):
     assert lab.engineering["delay_basis"] == "t6"
 
 
-def test_new_run_never_uses_old_anchor(anchor_file, interval_from_new_run, fake_auth, caplog):
+def test_new_run_never_uses_old_anchor(anchor_file, interval_from_new_run, caplog):
     with caplog.at_level(logging.INFO):
-        lab = tie(anchor_file, authority=fake_auth).label(interval_from_new_run)
-    assert lab.delay_basis == "authority" and lab.provenance["u_epoch_ns"] is None
+        lab = tie(anchor_file).label(interval_from_new_run)
+    assert lab.delay_basis == "radiod" and lab.provenance["u_epoch_ns"] is None
     assert "run" in caplog.text
 
 
-def test_anchor_for_another_radiod_is_ignored(anchor_file, interval, fake_auth):
-    lab = tie(anchor_file, radiod_status="b1b-status.local", authority=fake_auth).label(interval)
-    assert lab.delay_basis == "authority"
+def test_anchor_for_another_radiod_is_ignored(anchor_file, interval):
+    lab = tie(anchor_file, radiod_status="b1b-status.local").label(interval)
+    assert lab.delay_basis == "radiod"
 
 
-def test_name_mismatch_logs_info_once_per_channel(anchor_file, interval, fake_auth, caplog):
-    t = tie(anchor_file, radiod_status="b1b-status.local", authority=fake_auth)
+def test_name_mismatch_logs_info_once_per_channel(anchor_file, interval, caplog):
+    t = tie(anchor_file, radiod_status="b1b-status.local")
     with caplog.at_level(logging.INFO):
         t.label(interval)
         t.label(interval)
@@ -58,22 +57,29 @@ def test_name_mismatch_logs_info_once_per_channel(anchor_file, interval, fake_au
 
 
 def test_stale_anchor_falls_back(anchor_file, interval):
-    t = Tie(radiod_status="b4-status.local", anchor_path=anchor_file, authority=None,
+    t = Tie(radiod_status="b4-status.local", anchor_path=anchor_file,
             clock_ns=lambda: NOW + 121 * 10**9)
     lab = t.label(interval)
     assert lab.delay_basis == "radiod" and lab.provenance["origin"] == ""
 
 
-def test_stale_anchor_uses_authority(anchor_file, interval, fake_auth):
-    t = Tie(radiod_status="b4-status.local", anchor_path=anchor_file, authority=fake_auth,
-            clock_ns=lambda: NOW + 121 * 10**9)
-    assert t.label(interval).delay_basis == "authority"
-
-
-def test_future_anchor_refused(anchor_file, interval, fake_auth):
-    t = Tie(radiod_status="b4-status.local", anchor_path=anchor_file, authority=fake_auth,
+def test_future_anchor_refused(anchor_file, interval):
+    t = Tie(radiod_status="b4-status.local", anchor_path=anchor_file,
             clock_ns=lambda: NOW - 16 * 10**9)       # file stamped 26 s ahead of this clock
-    assert t.label(interval).delay_basis == "authority"
+    assert t.label(interval).delay_basis == "radiod"
+
+
+def test_fallback_never_adds_another_pairs_offset(anchor_file, interval):
+    # hf-timestd's offset belongs to its own channel's live pair.  The
+    # fallback uses this interval's own pair alone, and is untimed.
+    import inspect
+    assert "authority" not in inspect.signature(Tie).parameters
+    t = Tie(radiod_status="b4-status.local", anchor_path=anchor_file,
+            clock_ns=lambda: NOW + 121 * 10**9)
+    lab = t.label(interval)
+    assert lab.utc_ns == radiod_utc(interval)
+    assert lab.delay_basis == "radiod" and lab.t_level is None
+    assert lab.provenance["origin"] == "" and lab.provenance["u_epoch_ns"] is None
 
 
 def test_missing_anchor_falls_back(tmp_path, interval):
@@ -94,31 +100,15 @@ def test_status_names_compare_normalised(anchor_file, interval):
     assert normalise_status("b4-status:5006") == "b4-status"
 
 
-def test_authority_label_flags_its_uncertainty(anchor_file, interval_from_new_run, fake_auth):
-    lab = tie(anchor_file, authority=fake_auth, chain_delay_ns=18_700).label(interval_from_new_run)
-    assert lab.engineering["authority_sigma_ns"] == fake_auth.sigma_ns
-    assert lab.engineering["chain_delay_ns"] == 18_700 and lab.provenance["u_epoch_ns"] is None
-    assert lab.engineering["t_level"] == "T3" and lab.t_level == "T3"
-    assert lab.engineering["delay_basis"] == "authority"
-    assert lab.utc_ns == radiod_utc(interval_from_new_run) + fake_auth.snapshot.rtp_to_utc_offset_ns
-
-
-def test_unusable_offset_gives_radiod_label(anchor_file, interval):
-    snap = SimpleNamespace(offset_usable=False, rtp_to_utc_offset_ns=None,
-                           t_level_active=None, sigma_ns=None)
-    auth = SimpleNamespace(read=lambda: snap)
-    lab = tie(anchor_file, authority=auth, chain_delay_ns=900).label(
+def test_radiod_label_carries_its_engineering(anchor_file, interval):
+    lab = tie(anchor_file, chain_delay_ns=900).label(
         dataclasses.replace(interval, input_epoch_gps_s=0.0))
     assert lab.delay_basis == "radiod" and lab.t_level is None
     assert lab.utc_ns == radiod_utc(interval)
     assert lab.engineering["chain_delay_ns"] == 900
     assert lab.engineering["delay_basis"] == "radiod"
+    assert lab.engineering["authority_sigma_ns"] is None
     assert lab.provenance["u_epoch_ns"] is None
-
-
-def test_authority_read_none_gives_radiod(tmp_path, interval):
-    auth = SimpleNamespace(read=lambda: None)
-    assert tie(tmp_path / "x", authority=auth).label(interval).delay_basis == "radiod"
 
 
 def test_rtp_wrap_in_radiod_arithmetic(tmp_path):
@@ -196,16 +186,6 @@ def test_t6_returning_is_logged(anchor_file, interval, caplog):
         t.label(interval); t.label(other); t.label(other); t.label(interval)
     msgs = [r.getMessage() for r in caplog.records]
     assert len(msgs) == 2 and "another run" in msgs[0] and "applies again" in msgs[1]
-
-
-def test_authority_read_failure_warns_once(tmp_path, interval, caplog):
-    def boom():
-        raise OSError("gone")
-    t = tie(tmp_path / "x", authority=SimpleNamespace(read=boom))
-    with caplog.at_level(logging.WARNING):
-        for _ in range(3):
-            assert t.label(interval).delay_basis == "radiod"
-    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
 
 
 def test_normalise_trailing_dot_and_ipv6():
