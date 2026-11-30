@@ -6,3 +6,17 @@
 # mem_mib = 0          # resident memory one channel uses, in MiB
 # measured_on = ""     # station that took the measurement
 # measured_at = ""     # UTC date of the measurement
+
+# Task 23, 2026-11-29: 30 min per run after a 3 min settle, on AC0G-B4 (VM,
+# 14 vCPU) and SIGMA (bare metal, 16 CPU).  Per channel, from the 2-channel
+# runs: B4 1.90 cores guest-side, 2.00 scaled by the Proxmox host's VM CPU
+# over the guest's (9.82 / 9.33); SIGMA 1.86.  Peak memory 1577 and 1612 MiB.
+# One channel alone costs more (1.2-1.6 cores, 1.1 GiB): part of the cost is
+# fixed.  Four channels: 2.24 and 2.89 cores, 1985 and 2185 MiB.
+# 192 kS/s has no row: no run was clean (B4 restarted 1-2 times per window,
+# SIGMA's 1-channel run once).
+[versions."0.1.0".rates."64000"]
+cores = 1.0
+mem_mib = 806
+measured_on = "AC0G-B4, SIGMA"
+measured_at = "2026-11-29"

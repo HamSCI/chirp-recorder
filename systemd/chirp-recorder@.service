@@ -38,8 +38,11 @@ StandardError=inherit
 SyslogIdentifier=chirp-recorder@%i
 
 Nice=5
-# 2G until Task 23 measures the real figure.
-MemoryMax=2G
+# Task 23 (2026-11-29): 4 channels at 64 kS/s peaked at 2185 MiB, 2 at
+# 192 kS/s at 3.7 GiB.  Admission refuses a channel once its cost rows
+# pass 80 % of memory.max (806 MiB per channel, data/costs.toml), so four
+# channels need about 4G; 1.5 x the 4-channel peak would admit three.
+MemoryMax=4G
 MemorySwapMax=0
 
 NoNewPrivileges=true
