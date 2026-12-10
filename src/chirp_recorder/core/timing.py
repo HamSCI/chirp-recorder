@@ -4,7 +4,10 @@
 
   t6         the T6 anchor file projects the interval's input index to UTC
              nanoseconds.  It applies only when the file reads fresh, names
-             this radiod, and belongs to the interval's run.
+             this radiod, belongs to the interval's run, AND hf-timestd has
+             confirmed the anchor past the interval's last sample
+             (verified_through_utc_ns) under the generation in force when the
+             interval arrived.
   radiod     radiod's own RTP-to-GPS arithmetic through the interval's own
              status pair, when T6 does not apply.  Untimed: it carries the
              null provenance block, no T6 origin, and names itself in
@@ -16,6 +19,16 @@ that offset against its own channel's live (GPS_TIME, RTP_TIMESNAP) pair;
 added to this channel's pair it mixes two pairs, the sum that scattered
 codar-sounder's labels (one-sided spikes to -300 ms).  The "authority"
 basis that applied it is gone.
+
+CONFIRMATION (CODAR diagnosis 2026-12-10).  An RX888 input step moves the
+counter under the anchor; hf-timestd notices only when its next folds fail,
+then withdraws the anchor.  Rows labelled meanwhile sat 216-352 ms off, tagged
+T6.  So an interval waits (`Pending`, `decide`) until the file confirms past
+its end under the same `anchor_generation`.  A withdrawal, a new generation,
+a file without the two fields, or HOLD_MAX_S without confirmation gives the
+radiod label instead.  The generation is taken when the interval first comes
+to `decide`, at its arrival, so samples from before a break can never be
+confirmed by the anchor after it.
 
 `label()` stays pure: it reads the interval's frozen StatusPair, never a
 channel or the network.  The host clock only judges the anchor file's age.
@@ -48,6 +61,21 @@ COORDINATION_ENV = Path("/etc/sigmond/coordination.env")
 # radiod's GPS_TIME arrives up to 816 ms late on B4, so two readers' least-late
 # epochs differ by that much within one run.
 SAME_RUN_TOL_S = 2.0
+
+# How long an interval waits for hf-timestd to confirm the anchor past its end.
+# A fold confirms every 30-60 s and the file follows at once; 120 s holds about
+# 61 MB per 64 kS/s channel.
+HOLD_MAX_S = 120.0
+
+
+@dataclass
+class Pending:
+    """An interval waiting for its label.  `generation` is filled at the first
+    decide() that sees an anchor."""
+    iv: "Interval"
+    since_ns: int
+    generation: Optional[int] = None
+    label: Optional["Label"] = None     # the worker's slot for the decided label
 
 
 @dataclass(frozen=True)
@@ -144,7 +172,18 @@ class Tie:
                 log.info("channel %s: T6 anchor applies again", iv.channel)
 
     def label(self, iv: Interval) -> Label:
-        anchor = read_t6_anchor(self.anchor_path, now_ns=self.clock_ns())
+        """The label now, never waiting: T6 only if already confirmed."""
+        return self.decide(Pending(iv, since_ns=self.clock_ns()), final=True)
+
+    @staticmethod
+    def _end_index(iv: Interval) -> float:
+        return iv.first_input_index + len(iv.samples) * iv.input_samprate / iv.status_pair.output_samprate
+
+    def decide(self, p: Pending, *, final: bool = False) -> Optional[Label]:
+        """A Label, or None to wait.  `final` never waits."""
+        iv = p.iv
+        now = self.clock_ns()
+        anchor = read_t6_anchor(self.anchor_path, now_ns=now)
         if anchor is not None:
             mine, theirs = normalise_status(self.radiod_status), normalise_status(anchor.radiod_status)
             if mine != theirs:
@@ -156,15 +195,34 @@ class Tie:
                                "channel %s: T6 anchor belongs to another run (epoch %.3f s, "
                                "interval %.3f s); not using T6", iv.channel,
                                anchor.input_epoch_gps_s, iv.input_epoch_gps_s)
+            elif anchor.anchor_generation is None or anchor.verified_through_utc_ns is None:
+                self._note(iv, ("unverifiable",),
+                           "channel %s: T6 anchor file carries no confirmation "
+                           "(older hf-timestd); not using T6", iv.channel)
             else:
-                self._note(iv, ("t6",))
-                return Label(
-                    utc_ns=anchor.utc_ns_at(iv.first_input_index),
-                    delay_basis="t6", t_level="T6",
-                    provenance=provenance("T6", anchor.counter_epoch_id,
-                                          u_epoch_ns=anchor.u_epoch_ns, k=anchor.k, p=anchor.p,
-                                          a_level_provenance=anchor.a_level_provenance),
-                    engineering={"delay_basis": "t6", "t_level": "T6"})
+                if p.generation is None:
+                    # Only the arrival reaches here with None: every other
+                    # outcome ends the wait.
+                    p.generation = anchor.anchor_generation
+                if anchor.anchor_generation != p.generation:
+                    self._note(iv, ("generation",),
+                               "channel %s: T6 anchor changed generation while an interval "
+                               "waited; not using T6 for it", iv.channel)
+                elif anchor.verified_through_utc_ns < anchor.utc_ns_at(self._end_index(iv)):
+                    if not final and now - p.since_ns <= HOLD_MAX_S * 1e9:
+                        return None
+                    self._note(iv, ("unconfirmed",),
+                               "channel %s: T6 anchor not confirmed past an interval's end "
+                               "within %.0f s; not using T6 for it", iv.channel, HOLD_MAX_S)
+                else:
+                    self._note(iv, ("t6",))
+                    return Label(
+                        utc_ns=anchor.utc_ns_at(iv.first_input_index),
+                        delay_basis="t6", t_level="T6",
+                        provenance=provenance("T6", anchor.counter_epoch_id,
+                                              u_epoch_ns=anchor.u_epoch_ns, k=anchor.k, p=anchor.p,
+                                              a_level_provenance=anchor.a_level_provenance),
+                        engineering={"delay_basis": "t6", "t_level": "T6"})
 
         else:
             self._note(iv, ("noanchor",),

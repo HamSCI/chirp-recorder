@@ -425,11 +425,13 @@ def test_failure_traceback_logged_once_per_spell(two_channel_cfg, fake_sources, 
 
 
 def test_bad_interval_keeps_the_source(two_channel_cfg, fake_sources, made, monkeypatch):
-    calls = {"n": 0}
+    failed = set()
 
     def det(samples, *, fs, channel_centre_hz, group):
-        calls["n"] += 1
-        if calls["n"] == 1:
+        # The first interval on EACH channel fails: which worker thread calls
+        # first is a race, so a single global first failure was flaky.
+        if channel_centre_hz not in failed:
+            failed.add(channel_centre_hz)
             raise ValueError("bad")
         return GroupResult(group, 3, -40.0, -45.0, None, [], {})
     monkeypatch.setattr(dm, "detect_group", det)
@@ -453,3 +455,49 @@ def test_stop_before_source_is_known_and_put_after_close(two_channel_cfg, fake_s
     w.stop()
     w.run()                                  # returns at once; no source is started
     assert len(fake_sources.created) == n
+
+
+# ---- intervals wait for T6 confirmation (CODAR diagnosis 2026-12-10) ------------------------
+
+class _HoldingTie:
+    """decide() answers from a script: None (wait) until `ready` holds the interval's index."""
+    def __init__(self):
+        self.ready, self.finals = set(), []
+
+    def decide(self, p, *, final=False):
+        key = p.iv.first_rtp
+        if final:
+            self.finals.append(key)
+            return SimpleNamespace(delay_basis="radiod", utc_ns=0, key=key)
+        if key in self.ready:
+            return SimpleNamespace(delay_basis="t6", utc_ns=0, key=key)
+        return None
+
+
+def _holding_worker(tie, handled):
+    plan = SimpleNamespace(name="c", status="s", centre_hz=4.463e6, sample_rate_hz=64000, groups=())
+    w = ChannelWorker(plan, source_factory=None, tie=tie,
+                      writer=SimpleNamespace(put=lambda *a, **k: None),
+                      interval_s=30, reporter_id="X", version="1")
+    w._handle = lambda iv, label=None: handled.append((iv.first_rtp, label.delay_basis))
+    return w
+
+
+def test_an_unconfirmed_interval_is_held_and_order_kept():
+    tie, handled = _HoldingTie(), []
+    w = _holding_worker(tie, handled)
+    w._offer(_iv(0, "c"))
+    w._offer(_iv(1, "c"))
+    assert handled == []
+    tie.ready |= {0, 64}
+    w._offer(_iv(2, "c"))
+    assert handled == [(0, "t6"), (64, "t6")]
+
+
+def test_held_intervals_are_flushed_with_a_final_decision():
+    tie, handled = _HoldingTie(), []
+    w = _holding_worker(tie, handled)
+    w._offer(_iv(0, "c"))
+    w._offer(_iv(1, "c"))
+    w._flush()
+    assert handled == [(0, "radiod"), (64, "radiod")] and tie.finals == [0, 64]

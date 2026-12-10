@@ -193,3 +193,84 @@ def test_normalise_trailing_dot_and_ipv6():
     assert normalise_status("ff02::1") != normalise_status("ff02::2")
     assert normalise_status("[ff02::1]:5006") == "ff02::1"
     assert normalise_status("192.168.1.5:5006") == "192.168.1.5"
+
+
+# ---- T6 only where hf-timestd has confirmed the anchor (CODAR diagnosis 2026-12-10) --------
+# After an RX888 input step, hf-timestd withdrew the anchor only after its folds noticed;
+# rows labelled from the old anchor meanwhile sat 216-352 ms off, tagged T6.
+
+from chirp_recorder.core.timing import HOLD_MAX_S, Pending
+
+
+def _rewrite(path, anchor_doc, **over):
+    path.write_text(json.dumps(anchor_doc(**over)))
+
+
+def _end_utc(iv):
+    last = iv.first_input_index + len(iv.samples) * IN / iv.status_pair.output_samprate
+    return ANCHOR_UTC + round((last - ANCHOR_IDX) * 1e9 / IN)
+
+
+def test_unconfirmed_interval_waits(anchor_file, anchor_doc, interval):
+    _rewrite(anchor_file, anchor_doc, verified_through_utc_ns=_end_utc(interval) - 1)
+    t = tie(anchor_file)
+    assert t.decide(Pending(interval, since_ns=NOW)) is None
+
+
+def test_confirmed_interval_is_t6(anchor_file, anchor_doc, interval):
+    _rewrite(anchor_file, anchor_doc, verified_through_utc_ns=_end_utc(interval))
+    lab = tie(anchor_file).decide(Pending(interval, since_ns=NOW))
+    assert lab is not None and lab.delay_basis == "t6"
+
+
+def test_waits_then_confirms_under_the_same_generation(anchor_file, anchor_doc, interval):
+    _rewrite(anchor_file, anchor_doc, verified_through_utc_ns=_end_utc(interval) - 1)
+    t = tie(anchor_file)
+    p = Pending(interval, since_ns=NOW)
+    assert t.decide(p) is None
+    _rewrite(anchor_file, anchor_doc, verified_through_utc_ns=_end_utc(interval) + 10**9)
+    assert t.decide(p).delay_basis == "t6"
+
+
+def test_a_new_generation_while_waiting_is_never_t6(anchor_file, anchor_doc, interval):
+    _rewrite(anchor_file, anchor_doc, verified_through_utc_ns=_end_utc(interval) - 1)
+    t = tie(anchor_file)
+    p = Pending(interval, since_ns=NOW)
+    assert t.decide(p) is None
+    # the step: withdrawn, re-acquired under a new generation, confirmed far past
+    _rewrite(anchor_file, anchor_doc, anchor_generation=8,
+             verified_through_utc_ns=_end_utc(interval) + 100 * 10**9)
+    lab = t.decide(p)
+    assert lab is not None and lab.delay_basis == "radiod"
+    assert lab.utc_ns == radiod_utc(interval)
+
+
+def test_a_withdrawal_while_waiting_is_never_t6(anchor_file, anchor_doc, interval):
+    _rewrite(anchor_file, anchor_doc, verified_through_utc_ns=_end_utc(interval) - 1)
+    t = tie(anchor_file)
+    p = Pending(interval, since_ns=NOW)
+    assert t.decide(p) is None
+    _rewrite(anchor_file, anchor_doc, anchor_input_index=None)
+    assert t.decide(p).delay_basis == "radiod"
+
+
+def test_no_confirmation_within_the_hold_is_radiod(anchor_file, anchor_doc, interval):
+    _rewrite(anchor_file, anchor_doc, verified_through_utc_ns=_end_utc(interval) - 1)
+    t = Tie(radiod_status="b4-status.local", anchor_path=anchor_file,
+            clock_ns=lambda: NOW + int(HOLD_MAX_S * 1e9) + 1)
+    lab = t.decide(Pending(interval, since_ns=NOW))
+    assert lab is not None and lab.delay_basis == "radiod"
+
+
+def test_final_decision_never_waits(anchor_file, anchor_doc, interval):
+    _rewrite(anchor_file, anchor_doc, verified_through_utc_ns=_end_utc(interval) - 1)
+    lab = tie(anchor_file).decide(Pending(interval, since_ns=NOW), final=True)
+    assert lab.delay_basis == "radiod"
+
+
+def test_a_file_without_confirmation_fields_is_never_t6(anchor_file, anchor_doc, interval):
+    d = anchor_doc()
+    del d["verified_through_utc_ns"], d["anchor_generation"]
+    anchor_file.write_text(json.dumps(d))
+    assert tie(anchor_file).decide(Pending(interval, since_ns=NOW), final=True).delay_basis == "radiod"
+    assert tie(anchor_file).label(interval).delay_basis == "radiod"

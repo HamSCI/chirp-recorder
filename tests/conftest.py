@@ -192,7 +192,9 @@ def _doc(**over):
              anchor_input_index=ANCHOR_IDX, anchor_utc_ns=ANCHOR_UTC,
              input_samprate=129_600_000, input_epoch_gps_s=EPOCH_S,
              counter_epoch_id="epoch-7", u_epoch_ns=230.0, k=1.0, p=0.5,
-             a_level_provenance="measured", updated_at=_iso(ANCHOR_UPDATED_NS))
+             a_level_provenance="measured", updated_at=_iso(ANCHOR_UPDATED_NS),
+             # confirmed 60 s past the anchor, well past the test interval
+             verified_through_utc_ns=ANCHOR_UTC + 60 * 10**9, anchor_generation=7)
     d.update(over)
     return d
 

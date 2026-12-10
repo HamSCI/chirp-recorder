@@ -11,6 +11,7 @@ Rows go through one RowWriter, the sole owner of the sink connection
 """
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import os
@@ -30,7 +31,7 @@ from chirp_recorder.core.channels import ChannelPlan
 from chirp_recorder.core.detect import detect_group
 from chirp_recorder.core.rows import rows_for_group
 from chirp_recorder.core.source import RawChannelSource
-from chirp_recorder.core.timing import (COORDINATION_ENV, Tie, chain_delay_from_env,
+from chirp_recorder.core.timing import (COORDINATION_ENV, Pending, Tie, chain_delay_from_env,
                                         radiod_id_for_status)
 from hamsci_dsp import sigmondb_rows as sr
 from hamsci_dsp.timing import APPLIED_STATE_SCHEMA
@@ -84,6 +85,7 @@ class ChannelWorker(threading.Thread):
         self._clock = clock
         self._stop_evt = threading.Event()
         self._source = None
+        self._pending: collections.deque = collections.deque()   # intervals awaiting T6 confirmation
         self._spell_logged = False
         self._lock = threading.Lock()
         self.last_interval_at: Optional[float] = None
@@ -128,7 +130,7 @@ class ChannelWorker(threading.Thread):
                     if self._stop_evt.is_set():
                         break
                     try:
-                        self._handle(iv)
+                        self._offer(iv)
                         self._spell_logged = False
                     except Exception as exc:  # noqa: BLE001 - one bad interval keeps the source
                         self._bump("failures")
@@ -137,6 +139,7 @@ class ChannelWorker(threading.Thread):
                 self._bump("failures")
                 self._log_failure("source failed", exc, restart=True)
             finally:
+                self._flush()
                 self._source = None
                 if src is not None:
                     try:
@@ -160,8 +163,42 @@ class ChannelWorker(threading.Thread):
         else:
             log.error("channel %s %s again: %s%s", self.plan.name, what, exc, tail)
 
-    def _handle(self, iv) -> None:
-        label = self.tie.label(iv)
+    # --- intervals wait for T6 confirmation (timing.decide) -------------------
+
+    def _offer(self, iv) -> None:
+        """Queue an interval; write out every head interval whose label is decided.
+        The first decide() runs at arrival, so the interval takes the anchor
+        generation in force then (timing.py, CONFIRMATION)."""
+        decide = getattr(self.tie, "decide", None)
+        if decide is None:                      # a tie without confirmation (tests)
+            self._handle(iv)
+            return
+        p = Pending(iv, since_ns=time.time_ns())
+        p.label = decide(p)
+        self._pending.append(p)
+        self._drain()
+
+    def _drain(self, *, final: bool = False) -> None:
+        while self._pending:
+            head = self._pending[0]
+            if head.label is None:
+                head.label = self.tie.decide(head, final=final)
+                if head.label is None:
+                    return
+            self._pending.popleft()
+            try:
+                self._handle(head.iv, head.label)
+            except Exception as exc:  # noqa: BLE001 - one bad interval keeps the rest
+                self._bump("failures")
+                self._log_failure("interval failed", exc, restart=False)
+
+    def _flush(self) -> None:
+        """Source ended or stopping: decide every held interval now, never waiting."""
+        self._drain(final=True)
+
+    def _handle(self, iv, label=None) -> None:
+        if label is None:
+            label = self.tie.label(iv)
         detector_version = f"chirp-recorder/{self.version}"
         duration = len(iv.samples) / self.plan.sample_rate_hz
         n_rows = 0
