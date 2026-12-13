@@ -683,9 +683,10 @@ class Scout:
         opens the channel afresh.  The centre is rounded to a whole number
         of fine bins (a flagged centre is any float)."""
         dwell = replace(dwell, centre_hz=round(dwell.centre_hz / dwell.bin_hz) * dwell.bin_hz)
+        length = dwell.dwell_s if dwell.dwell_s > 0 else self.s.dwell_s
         start_utc = self._utcnow()
         t0 = self._mono()
-        acc = _Accum(dwell, FINE, settle_from=t0, deadline=t0 + self.s.dwell_s,
+        acc = _Accum(dwell, FINE, settle_from=t0, deadline=t0 + length,
                      keep_power=True)
         with self._fine_lock:
             self._fine_acc = acc
@@ -702,7 +703,7 @@ class Scout:
         if self._halted():
             return [], None
         sweeps, row, _, outcome = self._rows(acc, start_utc=start_utc,
-                                             duration_s=self.s.dwell_s, cost=FINE,
+                                             duration_s=length, cost=FINE,
                                              min_frames=self.s.min_frames, fold=True)
         if outcome == "starved":
             self._fine_stale = True

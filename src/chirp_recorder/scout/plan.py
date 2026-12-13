@@ -8,6 +8,7 @@ windows centred on published chirps no target window covers.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from chirp_recorder.scout.published import Published
@@ -22,7 +23,8 @@ class Dwell:
     centre_hz: float
     span_hz: float
     bin_hz: float
-    reason: str         # "band", "chirp" or "flag"
+    reason: str         # "band", "chirp", "flag" or "survey"
+    dwell_s: float = 0.0    # listening time; 0 means the scout's dwell_s
 
 
 class DwellCycle:
@@ -32,6 +34,8 @@ class DwellCycle:
         self._ti = 0            # next fixed target
         self._ci = 0            # next chirp window
         self._want_target = True
+        self._si = 0            # next survey window
+        self._since_survey = 0  # non-survey, non-flag dwells since the last survey
 
     def flag(self, centre_hz: float, now: float) -> bool:
         """Queue a fine window on a coarse hit; False (and nothing queued)
@@ -47,8 +51,13 @@ class DwellCycle:
         return min(max(centre_hz, half), self._s.nyquist_hz - half)
 
     def _dwell(self, centre_hz: float, reason: str) -> Dwell:
+        length = self._s.survey_dwell_s if reason == "survey" else self._s.dwell_s
         return Dwell("fine", self._clamp(centre_hz), self._s.fine_span_hz,
-                     self._s.fine_bin_hz, reason)
+                     self._s.fine_bin_hz, reason, length)
+
+    def _survey_centres(self) -> int:
+        """Windows needed to tile survey_span_hz: 33 of 2 MHz over 64.8 MHz."""
+        return math.ceil(self._s.survey_span_hz / self._s.fine_span_hz)
 
     def _chirp_windows(self, published: Published) -> list[float]:
         """Centres of one window per uncovered chirp, near duplicates merged."""
@@ -71,6 +80,14 @@ class DwellCycle:
             return self._dwell(centre, "flag")
         targets = [t * 1e6 for t in self._s.targets_mhz]
         chirps = self._chirp_windows(published)
+        every = max(1, math.ceil(1 / self._s.survey_floor - 1e-9))
+        if (not targets and not chirps) or self._since_survey >= every - 1:
+            n = self._survey_centres()
+            c = self._s.fine_span_hz / 2 + self._s.fine_span_hz * (self._si % n)
+            self._si += 1
+            self._since_survey = 0
+            return self._dwell(c, "survey")
+        self._since_survey += 1
         take_target = (self._want_target and bool(targets)) or not chirps
         self._want_target = not take_target
         if take_target:
