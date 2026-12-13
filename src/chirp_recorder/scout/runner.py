@@ -31,12 +31,12 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
-from hamsci_dsp.chirp.fold import GPS_UNIX, Family, arrival_phase, fold_dwell, whiten
+from hamsci_dsp.chirp.fold import GPS_UNIX, Family, fold_dwell, whiten
 from hamsci_dsp.chirp.scout_screen import match_key, reject_match
 from hamsci_dsp.chirp.streaks import BinBackground, Dash, Streak, find_streaks, frame_dashes
 
 from chirp_recorder.core.writer import ROWS_KEEP_DAYS, _json_default
-from chirp_recorder.scout.families import seed_band, seed_families
+from chirp_recorder.scout.families import band_phase, seed_band, seed_families
 from chirp_recorder.scout.foldview import (Pending, drop_shadows, duplicates_fold,
                                            is_long_period, peak_streak, scores_json,
                                            sibling_period)
@@ -650,13 +650,15 @@ class Scout:
         reported, the line search's streaks included.  Otherwise the frames
         fold over the seed families; a peak that repeats a pending nomination
         emits a fold row (``confirmed = "repeat"``), and every peak becomes a
-        pending for the next visit.  A line-search streak that duplicates a
-        fold peak drops; the rest emit as line-search rows, a 2 s or 3 s one
+        pending for the next visit.  The seed names the row's transmitter
+        (``seed_band``): its centre and arrival phase when one band holds the
+        peak, no phase and ``phase_ambiguous`` when bands disagree on it.  A
+        line-search streak that duplicates a fold peak drops; the rest emit as line-search rows, a 2 s or 3 s one
         after its 1 s and 0.5 s siblings have folded."""
         d = acc.dwell
         fams = self._seed_families()
         u = acc.utc_s()
-        if u is None or source != "gps_time":
+        if u is None:
             return [], {"fold": "skipped_no_gps", "n_families": len(fams),
                         "n_nominated": 0, "n_confirmed": 0, "dropped_fold_shadow": 0,
                         "dropped_fold_duplicate": 0}
@@ -674,18 +676,21 @@ class Scout:
         for peak, ok in zip(peaks, confirmed):
             if not ok:
                 continue
-            lo = seed_band(peak.family, peak.freq_hz)
+            band = seed_band(peak)
             n_sweeps = int(round(duration / peak.family.period_s))
-            as_streak = peak_streak(peak, lo, n_sweeps)
+            as_streak = peak_streak(peak, band.centre_hz, n_sweeps)
             eng: dict = {"time_source": source, "source": "fold", "confirmed": "repeat"}
+            if band.ambiguous:
+                eng["phase_ambiguous"] = "1"
+                eng["phase_candidates"] = ",".join(f"{c:.0f}" for c in band.candidates)
             rej = reject_match(as_streak, self.published.rejects)
             if rej:
                 eng["local_reject"] = rej
             rows.append(fold_row(peak, dwell=d, start_utc=start_utc,
                                  reporter_id=self.reporter_id, frame_s=frame_s,
-                                 duration_s=duration, phase=arrival_phase(peak, lo),
+                                 duration_s=duration, phase=band_phase(peak, band),
                                  matched_key=match_key(as_streak, self.published.chirps),
-                                 engineering=eng))
+                                 engineering=eng, centre_hz=band.centre_hz))
         n_dup = 0
         z = None
         for s, key, eng in passed:

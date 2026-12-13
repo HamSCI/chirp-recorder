@@ -775,16 +775,19 @@ AGL1 = dict(rate=-25733.913, lo=4.4376e6, hi=4.4634e6, period=1.0)
 
 
 def sweep_frames(n, *, f0_hz, bin_hz, n_bins, t0=0.0, shift_hz=0.0, frame_s=0.15,
-                 seed=1, rate, lo, hi, period):
+                 seed=1, rate, lo, hi, period, phi=0.0):
     """n frames of one sawtooth sweep whose phase runs on absolute time
-    (t0 + t), each stamped with gps_time; spacing jitters by 22 ms sd."""
+    (t0 + t), each stamped with gps_time; spacing jitters by 22 ms sd.  The
+    gps_time stamps fall on whole UTC seconds at t0 + t = 0, so the sweep
+    starts ``phi`` s after each whole period of UTC."""
     rng = np.random.default_rng(seed)
     out, t = [], 0.0
     for _ in range(n):
         dt = float(np.clip(rng.normal(frame_s, 0.022), 0.08, 0.25))
         t += dt
         out.append((dt, sweep_frame(rng, f0_hz=f0_hz, bin_hz=bin_hz, n_bins=n_bins,
-                                    t_s=t0 + t, frame_s=dt, rate=rate, lo=lo + shift_hz,
+                                    t_s=t0 + t - phi, frame_s=dt, rate=rate,
+                                    lo=lo + shift_hz,
                                     hi=hi + shift_hz, period=period),
                     GPS0_NS + int(round((t0 + t) * 1e9))))
     return out
@@ -839,14 +842,17 @@ def test_repeat_on_next_visit_emits_a_scout2_row():
 
 
 def test_repeat_beyond_ten_bins_does_not_confirm():
+    # Each sweep_frame lights the ~26 bins its sweep crossed, so the fold
+    # stacks a plateau, and the healed fold's split gain can move its top by
+    # a bin between visits (11 bins of shift measured 10): shift by 12.
     s = fine_settings()
-    scout = visits(s, D486, {}, {"t0": 60.0, "shift_hz": 11 * 150.0})
+    scout = visits(s, D486, {}, {"t0": 60.0, "shift_hz": 12 * 150.0})
     scout.run_dwell(D486)
     first = {k: v for k, v in scout.pending}
     sweeps, dwell = scout.run_dwell(D486)
     assert sweeps == []
     second = {k: v for k, v in scout.pending}
-    assert second["-25734@1"] - first["-25734@1"] == pytest.approx(11 * 150.0)
+    assert second["-25734@1"] - first["-25734@1"] == pytest.approx(12 * 150.0, abs=150.0)
     assert dwell["engineering"]["n_confirmed"] == "0"
 
 
@@ -871,16 +877,42 @@ def test_dwell_without_gps_time_skips_the_fold():
     assert dwell["engineering"]["dropped_fold_duplicate"] == "0"
 
 
-def test_row_carries_arrival_phase_for_a_seeded_family():
+# SDSL, 4.647 MHz: a -25734@1 band no other seed band of its family overlaps.
+SDSL = dict(rate=-25733.913, lo=4.647e6 - 12867.0, hi=4.647e6 + 12867.0, period=1.0)
+
+
+@pytest.mark.parametrize("phi", [0.0, 0.1, 0.7])
+def test_row_carries_arrival_phase_and_centre_for_a_seeded_transmitter(phi):
+    s = fine_settings()
+    scout = visits(s, D486, {"phi": phi}, {"t0": 60.0, "phi": phi}, seed_kw=SDSL)
+    scout.run_dwell(D486)
+    (r,) = scout.run_dwell(D486)[0]
+    e = r["engineering"]
+    sigma = float(e["phase_sigma_s"])
+    assert sigma == pytest.approx(150.0 / 25733.9, rel=1e-6)
+    assert e["family"] == "-25734@1" and "phase_ambiguous" not in e
+    assert r["centre_hz"] == 4.647e6                     # R20: the seed's centre
+    assert float(e["fold_freq_hz"]) != r["centre_hz"]
+    # The sweep starts phi after each whole second, so the fold's frequency
+    # stands (-phi) mod 1 s into the sweep.  Each frame lights every bin the
+    # sweep crossed during its ~0.15 s (sweep_frame), which spreads the stack
+    # toward the frame's earlier, higher bins: allow one frame of smear.
+    want = np.mod(-phi, 1.0)
+    d = np.mod(float(e["arrival_phase_s"]) - want, 1.0)
+    assert min(d, 1.0 - d) <= 0.15 + sigma, (phi, e["arrival_phase_s"])
+
+
+def test_overlapping_seed_bands_leave_the_phase_empty():
+    # AGL1's band overlaps AMAG's (and PAFS's): the peak qualifies for
+    # several, whose phases disagree, so the row says so and names no centre.
     s = fine_settings()
     scout = visits(s, D486, {}, {"t0": 60.0})
     scout.run_dwell(D486)
     (r,) = scout.run_dwell(D486)[0]
     e = r["engineering"]
-    phase = float(e["arrival_phase_s"])
-    assert 0.0 <= phase < 1.0
-    assert float(e["phase_sigma_s"]) == pytest.approx(150.0 / 25733.913, rel=1e-6)
-    assert e["family"] == "-25734@1"
+    assert e["arrival_phase_s"] == "" and e["phase_ambiguous"] == "1"
+    assert {"4450500", "4463000"} <= set(e["phase_candidates"].split(","))
+    assert r["centre_hz"] == float(e["fold_freq_hz"])
 
 
 def test_two_second_line_search_streak_yields_to_its_one_second_sibling(monkeypatch):

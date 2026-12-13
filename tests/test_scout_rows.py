@@ -208,6 +208,8 @@ def test_fold_row_matches_ddl_and_carries_the_fold():
     assert list(r) == SWEEP_COLS
     assert r["rate_hz_per_s"] == -25733.9 and r["period_s"] == 1.0
     assert r["centre_hz"] == 4.4634e6 and r["span_hz"] == 25734.0
+    assert r["duration_s"] is None     # a CODAR fills its period; the dwell row has the length
+    assert float(r["engineering"]["fold_freq_hz"]) == 4.4634e6
     assert r["snr_db"] == pytest.approx(20 * np.log10(40.0))
     assert r["n_sweeps"] == 12 and r["fit_score"] is None and r["clipped"] is False
     assert r["detector_version"] == "scout-2"
@@ -223,3 +225,13 @@ def test_fold_row_without_a_seeded_band_leaves_phase_empty():
     r = fold_row(_peak(), dwell=D, start_utc=T0, reporter_id="AC0G/T7", frame_s=0.15,
                  duration_s=11.6, phase=(None, 0.0058), matched_key="", engineering={})
     assert r["engineering"]["arrival_phase_s"] == ""
+
+
+def test_fold_row_takes_the_seed_transmitters_centre():
+    # R20: the seed names one transmitter, so the row carries its centre;
+    # the peak's own frequency stays in fold_freq_hz.
+    r = fold_row(_peak(), dwell=D, start_utc=T0, reporter_id="AC0G/T7", frame_s=0.15,
+                 duration_s=11.6, phase=(0.25, 0.0058), matched_key="",
+                 engineering={}, centre_hz=4.4505e6)
+    assert r["centre_hz"] == 4.4505e6
+    assert float(r["engineering"]["fold_freq_hz"]) == 4.4634e6

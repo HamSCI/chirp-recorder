@@ -179,12 +179,12 @@ def sibling_period(z: np.ndarray, u_s: np.ndarray, s: Streak, *, f0_hz: float,
     return best, scores
 
 
-def peak_streak(peak: FoldPeak, sweep_lo_hz: Optional[float], n_sweeps: int) -> Streak:
-    """A fold peak dressed as a streak for match_key and reject_match: the
-    seeded band's centre when the seed knows the band, else the peak."""
+def peak_streak(peak: FoldPeak, centre_hz: Optional[float], n_sweeps: int) -> Streak:
+    """A fold peak dressed as a streak for match_key and reject_match: centred
+    on the seed transmitter the peak belongs to when the seed names one
+    (``seed_band``'s centre_hz), else on the peak."""
     fam = peak.family
-    centre = (peak.freq_hz if sweep_lo_hz is None
-              else sweep_lo_hz + fam.sweep_bw_hz / 2)
+    centre = peak.freq_hz if centre_hz is None else centre_hz
     return Streak(centre_hz=float(centre), span_hz=float(fam.sweep_bw_hz),
                   rate_hz_per_s=float(fam.rate_hz_s), period_s=float(fam.period_s),
                   duration_s=None, snr_db=20.0 * float(np.log10(max(peak.sigma, 1e-12))),
