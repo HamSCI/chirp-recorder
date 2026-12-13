@@ -121,10 +121,11 @@ def test_load_costs_turns_string_rates_into_ints(tmp_path):
     assert load_costs(p) == {"0.1.0": {64_000: (0.2, 300 << 20)}}
 
 
-def test_shipped_costs_file_holds_the_task_23_row():
-    # 64 kS/s measured on AC0G-B4 and SIGMA (2026-11-29); 192 kS/s has no
-    # clean run, so it has no row.
-    assert load_costs() == {"0.1.0": {64000: (1.0, 806 << 20)}}
+def test_shipped_costs_file_holds_the_measured_rows():
+    # 64 kS/s measured on AC0G-B4 and SIGMA (2026-11-29); 192 kS/s re-measured
+    # on SIGMA under MemoryMax 4G (2026-12-13), from the 2-channel run.
+    assert load_costs() == {"0.1.0": {64000: (1.0, 806 << 20),
+                                      192000: (0.94, 1879 << 20)}}
 
 
 def _fake_proc(root, cpu_psi="12.50", mem_psi="3.25", omit_psi=False):
