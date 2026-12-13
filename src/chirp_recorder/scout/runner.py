@@ -241,6 +241,43 @@ def replay(power_db, t_s, *, f0_hz: float, bin_hz: float, view: str = "fine") ->
     return acc.streaks()[0]
 
 
+def replay_fold(power_db, t_s, *, f0_hz: float, bin_hz: float,
+                dwell_s: float) -> list[list]:
+    """Fold a saved waterfall (frames x bins, bin 0 at f0_hz) one dwell_s slice
+    at a time; one list of FoldPeaks per slice.
+
+    It mirrors the runner's nomination path: fold_dwell over the seed
+    families with the settings' default nominate_sigma and null_contrast, then
+    drop_shadows.  No pendings: every slice stands alone.  A final partial
+    slice (shorter than dwell_s by more than one frame) is dropped.
+
+    ``t_s`` goes to the fold as u_s exactly as given.  A recording that holds
+    host packet-arrival time, as the SIGMA fixture does, gives a fold phase
+    that means nothing; the replay tests detection only."""
+    p = np.asarray(power_db, dtype=float)
+    t = np.asarray(t_s, dtype=float)
+    if len(t) == 0:
+        return []
+    fams = seed_families()
+    cfg = ScoutSettings()
+    frame_s = float(np.median(np.diff(t))) if len(t) > 1 else 0.0
+    t0, out, k = float(t[0]), [], 0
+    while t0 + k * dwell_s <= t[-1]:
+        lo, hi = t0 + k * dwell_s, t0 + (k + 1) * dwell_s
+        if t[-1] < hi - frame_s:
+            break
+        sel = (t >= lo) & (t < hi)
+        k += 1
+        if not sel.any():
+            out.append([])
+            continue
+        peaks = fold_dwell(p[sel], t[sel], f0_hz=f0_hz, bin_hz=bin_hz, families=fams,
+                           nominate_sigma=cfg.nominate_sigma,
+                           null_contrast=cfg.null_contrast)
+        out.append(drop_shadows(peaks)[0])
+    return out
+
+
 class _Frame:
     """A saved frame dressed as the parts of a ka9q ChannelStatus _Accum reads."""
 

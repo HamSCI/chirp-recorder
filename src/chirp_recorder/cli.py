@@ -320,7 +320,7 @@ def _handle_scout(args) -> int:
 
 def _handle_scout_replay(args) -> int:
     import numpy as np
-    from chirp_recorder.scout.runner import replay
+    from chirp_recorder.scout.runner import replay, replay_fold
     _setup_logging(False)
     with np.load(args.file) as z:
         power = np.asarray(z["power_db"], dtype=float)
@@ -332,6 +332,13 @@ def _handle_scout_replay(args) -> int:
         print("chirp-recorder: the file holds no f0_hz or bin_hz; pass --f0-hz and --bin-hz",
               file=sys.stderr)
         return 2
+    if args.fold:
+        for i, peaks in enumerate(replay_fold(power, t_s, f0_hz=f0, bin_hz=bin_hz,
+                                              dwell_s=args.dwell_s)):
+            for pk in peaks:
+                print(f"{i} {i * args.dwell_s:.1f} {pk.family.key} {pk.family.period_s:g} "
+                      f"{pk.freq_hz / 1e6:.4f} {pk.sigma:.1f} {pk.null_ratio:.2f}")
+        return 0
     for s in replay(power, t_s, f0_hz=f0, bin_hz=bin_hz, view=args.view):
         print(json.dumps({"centre_hz": round(s.centre_hz, 1), "span_hz": round(s.span_hz, 1),
                           "rate_hz_per_s": round(s.rate_hz_per_s, 1),
@@ -424,6 +431,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--f0-hz", type=float, help="Bin 0's frequency (default: the file's f0_hz)")
     p.add_argument("--view", choices=("fine", "coarse"), default="fine",
                    help="Whose caps to apply (default fine)")
+    p.add_argument("--fold", action="store_true",
+                   help="Print fold peaks as a table (slice, start s, family, period, "
+                        "MHz, sigma, null ratio) instead of line-search streaks")
+    p.add_argument("--dwell-s", type=float, default=12.0,
+                   help="Slice length for --fold (default 12)")
     return parser
 
 
