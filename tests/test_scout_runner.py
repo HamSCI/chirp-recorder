@@ -867,6 +867,8 @@ def test_dwell_without_gps_time_skips_the_fold():
     assert dwell["engineering"]["time_source"] == "monotonic"
     assert dwell["engineering"]["fold"] == "skipped_no_gps"
     assert dwell["n_streaks"] == 0
+    assert dwell["engineering"]["dropped_fold_shadow"] == "0"
+    assert dwell["engineering"]["dropped_fold_duplicate"] == "0"
 
 
 def test_row_carries_arrival_phase_for_a_seeded_family():

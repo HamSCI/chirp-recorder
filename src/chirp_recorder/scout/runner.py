@@ -621,7 +621,8 @@ class Scout:
         u = acc.utc_s()
         if u is None or source != "gps_time":
             return [], {"fold": "skipped_no_gps", "n_families": len(fams),
-                        "n_nominated": 0, "n_confirmed": 0}
+                        "n_nominated": 0, "n_confirmed": 0, "dropped_fold_shadow": 0,
+                        "dropped_fold_duplicate": 0}
         power = np.stack(acc.power)
         peaks = fold_dwell(power, u, f0_hz=acc.f0_hz, bin_hz=d.bin_hz, families=fams,
                            nominate_sigma=self.s.nominate_sigma,

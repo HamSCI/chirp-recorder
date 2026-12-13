@@ -56,25 +56,61 @@ class Pending:
     def visit(self, peaks: Sequence[FoldPeak], *, lo_hz: float, hi_hz: float,
               tol_hz: float, now: float) -> list[bool]:
         """One dwell over [lo_hz, hi_hz): whether each peak confirms a pending
-        one, after which this dwell's peaks replace the pendings it covered."""
+        one, after which this dwell's peaks replace the pendings it covered.
+
+        A pending counts as covered only when it lies at least its family's
+        sweep span |r|·P inside either edge: fold_dwell drops a peak that
+        close to an edge, so this dwell could never repeat it there.
+
+        One source gives one row.  Peaks claim pendings strongest first, each
+        pending confirming at most one peak and each peak at most one pending.
+        A confirmed peak also stands down when a stronger confirmed peak of a
+        neighbouring family (same period and sign, rate within
+        REPEAT_RATE_FRAC) lies within their combined sweep widths: -22058 and
+        -25734 Hz/s fold alike and can both hold pendings for one sweep."""
         self.items = {k: v for k, v in self.items.items() if now - v[0] <= PENDING_MAX_AGE_S}
-        covered = [k for k in self.items if lo_hz <= k[1] < hi_hz]
+
+        def inside(k: tuple[str, float]) -> bool:
+            _, rate, period = self.items[k]
+            m = abs(rate) * period
+            return lo_hz + m <= k[1] < hi_hz - m
+
+        covered = [k for k in self.items if inside(k)]
         slack = 1e-6 * max(tol_hz, 1.0)
 
         def repeats(p: FoldPeak, k: tuple[str, float]) -> bool:
             _, rate, period = self.items[k]
-            r = p.family.rate_hz_s
-            return (abs(p.family.period_s - period) <= 1e-6 and r * rate > 0
-                    and abs(r - rate) <= REPEAT_RATE_FRAC * max(abs(r), abs(rate))
+            return (_neighbours(p.family.rate_hz_s, p.family.period_s, rate, period)
                     and abs(k[1] - p.freq_hz) <= tol_hz + slack)
 
-        confirmed = [any(repeats(p, k) for k in covered) for p in peaks]
+        confirmed = [False] * len(peaks)
+        free = list(covered)
+        won: list[FoldPeak] = []
+        for i in sorted(range(len(peaks)), key=lambda j: -peaks[j].sigma):
+            p = peaks[i]
+            k = next((k for k in free if repeats(p, k)), None)
+            if k is None:
+                continue
+            free.remove(k)
+            if any(_neighbours(p.family.rate_hz_s, p.family.period_s,
+                               w.family.rate_hz_s, w.family.period_s)
+                   and abs(p.freq_hz - w.freq_hz)
+                   <= p.family.sweep_bw_hz + w.family.sweep_bw_hz for w in won):
+                continue
+            won.append(p)
+            confirmed[i] = True
         for k in covered:
             del self.items[k]
         for p in peaks:
             self.items[(p.family.key, float(p.freq_hz))] = (
                 now, p.family.rate_hz_s, p.family.period_s)
         return confirmed
+
+
+def _neighbours(r1: float, p1: float, r2: float, p2: float) -> bool:
+    """Same period and sign, rates within REPEAT_RATE_FRAC of the larger."""
+    return (abs(p1 - p2) <= 1e-6 and r1 * r2 > 0
+            and abs(r1 - r2) <= REPEAT_RATE_FRAC * max(abs(r1), abs(r2)))
 
 
 def drop_shadows(peaks: Sequence[FoldPeak]) -> tuple[list[FoldPeak], int]:

@@ -69,3 +69,36 @@ def test_streak_duplicates_a_peak_of_the_neighbouring_rate():
     s = Streak(4.4505e6, 25734.0, -25700.0, 1.0, None, 30.0, 10, 0.9, False, ())
     n1 = Family(-22057.6, 1.0, 22058.0, "-22058@1")
     assert duplicates_fold(s, [peak(n1, 4.4634e6)], 1500.0)
+
+
+def test_a_pending_inside_another_windows_edge_margin_survives_it():
+    """Window A (4-6 MHz) nominates at 5.99 MHz.  Window B (5.98-7.98 MHz)
+    holds it 10 kHz inside its edge, within AGL1's 25.7 kHz sweep span, where
+    B's fold drops peaks: B's visit must not delete it, and A's next visit
+    confirms it."""
+    p = Pending()
+    p.visit([peak(freq=5.99e6)], lo_hz=4e6, hi_hz=6.2e6, tol_hz=1500.0, now=0.0)
+    p.visit([], lo_hz=5.98e6, hi_hz=7.98e6, tol_hz=1500.0, now=10.0)
+    assert list(p) == [("-25734@1", 5.99e6)]
+    assert p.visit([peak(freq=5.99e6)], lo_hz=4e6, hi_hz=6.2e6, tol_hz=1500.0,
+                   now=20.0) == [True]
+
+
+def test_one_pending_confirms_one_peak_and_one_source_one_row():
+    n1 = Family(-22057.6, 1.0, 22058.0, "-22058@1")
+    # One pending, two matching peaks: only the stronger confirms.
+    p = Pending()
+    p.visit([peak()], lo_hz=4e6, hi_hz=5e6, tol_hz=1500.0, now=0.0)
+    assert p.visit([peak(sigma=30.0), peak(n1, 4.4634e6 + 900, sigma=35.0)],
+                   lo_hz=4e6, hi_hz=5e6, tol_hz=1500.0, now=10.0) == [False, True]
+    # Two pendings 45 bins apart, both families again: one sweep, one row.
+    p = Pending()
+    a, b = peak(freq=4.4634e6, sigma=40.0), peak(n1, 4.4634e6 + 45 * 150, sigma=38.0)
+    p.visit([a, b], lo_hz=4e6, hi_hz=5e6, tol_hz=1500.0, now=0.0)
+    assert p.visit([a, b], lo_hz=4e6, hi_hz=5e6, tol_hz=1500.0, now=10.0) == [True, False]
+    assert len(p) == 2                       # both stay pending for the next visit
+    # A far-away sweep of the neighbouring family is another source.
+    p = Pending()
+    c = peak(n1, 4.70e6, sigma=38.0)
+    p.visit([a, c], lo_hz=4e6, hi_hz=5e6, tol_hz=1500.0, now=0.0)
+    assert p.visit([a, c], lo_hz=4e6, hi_hz=5e6, tol_hz=1500.0, now=10.0) == [True, True]
