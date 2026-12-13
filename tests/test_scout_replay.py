@@ -132,3 +132,18 @@ def test_scout_replay_fold_flag_prints_a_table(capsys):
     lines = capsys.readouterr().out.strip().splitlines()
     assert lines and all(len(x.split()) == 7 for x in lines), lines
     assert any(x.split()[2] == "-25734@1" for x in lines), lines
+
+
+def test_replay_one_agl1_per_dwell_at_any_length_and_offset():
+    """R22: a split sweep's two halves land a frame's sweep (~26 bins) off the
+    nominal width apart on real frames; its wrap partner must still drop.  One
+    -25734@1 peak per dwell at 8, 10 and 12 s, from several start offsets."""
+    from chirp_recorder.scout.runner import replay_fold
+    power, t_s, f0, bin_hz = _fixture()
+    for dwell_s in (8.0, 10.0, 12.0):
+        for skip in (0, 7, 13, 21):
+            slices = replay_fold(power[skip:], t_s[skip:], f0_hz=f0, bin_hz=bin_hz,
+                                 dwell_s=dwell_s)
+            for i, peaks in enumerate(slices):
+                assert len(_agl1(peaks)) == 1, (dwell_s, skip, i,
+                                                [(p.bin, round(p.sigma, 1)) for p in _agl1(peaks)])

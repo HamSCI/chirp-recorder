@@ -132,11 +132,14 @@ def drop_shadows(peaks: Sequence[FoldPeak]) -> tuple[list[FoldPeak], int]:
     return kept, len(peaks) - len(kept)
 
 
-def duplicates_fold(s: Streak, peaks: Sequence[FoldPeak], tol_hz: float) -> bool:
+def duplicates_fold(s: Streak, peaks: Sequence[FoldPeak], tol_hz: float,
+                    frame_s: float = 0.0) -> bool:
     """Whether a line-search streak is a fold peak seen again: same sign, rate
     within MATCH_RATE_FRAC (15 %, of the larger magnitude) of the peak's family, and the peak's frequency within tol_hz
     of the streak's centre or anywhere on its swept band (the fold reports
-    the frequency at each whole period, which may sit anywhere on the band)."""
+    the frequency at each whole period, which may sit anywhere on the band,
+    and up to one frame's sweep, |r|·frame_s, past it: each frame lights every
+    bin the sweep crossed in it)."""
     lo = s.centre_hz - s.span_hz / 2 - tol_hz
     hi = s.centre_hz + s.span_hz / 2 + tol_hz
     for p in peaks:
@@ -144,7 +147,8 @@ def duplicates_fold(s: Streak, peaks: Sequence[FoldPeak], tol_hz: float) -> bool
         big = max(abs(r), abs(s.rate_hz_per_s))
         if r * s.rate_hz_per_s <= 0 or abs(s.rate_hz_per_s - r) > MATCH_RATE_FRAC * big:
             continue
-        if abs(s.centre_hz - p.freq_hz) <= tol_hz or lo <= p.freq_hz <= hi:
+        smear = abs(r) * max(frame_s, 0.0)
+        if abs(s.centre_hz - p.freq_hz) <= tol_hz or lo - smear <= p.freq_hz <= hi + smear:
             return True
     return False
 

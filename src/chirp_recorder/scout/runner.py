@@ -694,7 +694,7 @@ class Scout:
         n_dup = 0
         z = None
         for s, key, eng in passed:
-            if duplicates_fold(s, peaks, tol):
+            if duplicates_fold(s, peaks, tol, frame_s=frame_s):
                 n_dup += 1
                 continue
             eng = {**eng, "time_source": source, "source": "line_search"}

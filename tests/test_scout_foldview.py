@@ -102,3 +102,13 @@ def test_one_pending_confirms_one_peak_and_one_source_one_row():
     c = peak(n1, 4.70e6, sigma=38.0)
     p.visit([a, c], lo_hz=4e6, hi_hz=5e6, tol_hz=1500.0, now=0.0)
     assert p.visit([a, c], lo_hz=4e6, hi_hz=5e6, tol_hz=1500.0, now=10.0) == [True, True]
+
+
+def test_a_peak_one_frame_of_smear_past_the_band_is_still_a_duplicate():
+    # Each frame lights every bin the sweep crossed in it (~0.15 s x 25.7 kHz/s
+    # = 3.9 kHz), so a fold peak can stand up to one frame's sweep past the
+    # streak's band (4.6627 MHz against a band top of 4.6599 MHz): same source.
+    s = Streak(4646925.0, 25734.0, -25700.0, 1.0, None, 30.0, 10, 0.9, False, ())
+    assert duplicates_fold(s, [peak(freq=4662675.0)], 1500.0, frame_s=0.15)
+    assert not duplicates_fold(s, [peak(freq=4662675.0)], 1500.0)          # no frame given
+    assert not duplicates_fold(s, [peak(freq=4672000.0)], 1500.0, frame_s=0.15)  # beyond
