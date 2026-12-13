@@ -6,7 +6,8 @@ import pytest
 
 from chirp_recorder.scout.plan import Dwell
 from chirp_recorder.scout.published import Published
-from chirp_recorder.scout.rows import dwell_row, screen, sweep_row
+from chirp_recorder.scout.rows import dwell_row, fold_row, screen, sweep_row
+from hamsci_dsp.chirp.fold import Family, FoldPeak
 from hamsci_dsp.chirp.scout_screen import Signature
 from hamsci_dsp.chirp.streaks import Streak
 
@@ -34,7 +35,7 @@ def test_sweep_row_matches_ddl():
     assert list(r) == SWEEP_COLS
     assert r["time"] == "2026-11-28T03:04:05.123Z"
     assert r["engineering"] == {"n": "3"} and r["bin_hz"] == 150.0
-    assert (r["detector_version"], r["schema_version"], r["clipped"]) == ("scout-1", 1, False)
+    assert (r["detector_version"], r["schema_version"], r["clipped"]) == ("scout-2", 1, False)
     json.dumps(r)
 
 
@@ -192,3 +193,33 @@ def test_screen_keeps_a_codar_wide_streak():
     kept, dropped = screen([codar], Published((), (), None, "none"),
                            nyquist_hz=64.8e6, min_sweeps=5, min_fit=0.6, min_span_hz=10_000.0)
     assert [k[0] for k in kept] == [codar] and dropped["narrow"] == 0
+
+
+def _peak(sigma=40.0):
+    fam = Family(-25733.9, 1.0, 25734.0, "-25734@1")
+    return FoldPeak(fam, 4000, 4.4634e6, sigma, 6.0, {0.25: 10.0, 0.5: 20.0, 1.0: sigma}, 150.0)
+
+
+def test_fold_row_matches_ddl_and_carries_the_fold():
+    r = fold_row(_peak(), dwell=D, start_utc=T0, reporter_id="AC0G/T7", frame_s=0.15,
+                 duration_s=11.6, phase=(0.25, 150.0 / 25733.9), matched_key="",
+                 engineering={"time_source": "gps_time", "source": "fold",
+                              "confirmed": "repeat"})
+    assert list(r) == SWEEP_COLS
+    assert r["rate_hz_per_s"] == -25733.9 and r["period_s"] == 1.0
+    assert r["centre_hz"] == 4.4634e6 and r["span_hz"] == 25734.0
+    assert r["snr_db"] == pytest.approx(20 * np.log10(40.0))
+    assert r["n_sweeps"] == 12 and r["fit_score"] is None and r["clipped"] is False
+    assert r["detector_version"] == "scout-2"
+    e = r["engineering"]
+    assert e["confirmed"] == "repeat" and e["family"] == "-25734@1"
+    assert float(e["arrival_phase_s"]) == 0.25 and float(e["fold_sigma"]) == 40.0
+    assert json.loads(e["period_scores"]) == {"0.25": 10.0, "0.5": 20.0, "1": 40.0}
+    assert all(isinstance(v, str) for v in e.values())
+    json.dumps(r)
+
+
+def test_fold_row_without_a_seeded_band_leaves_phase_empty():
+    r = fold_row(_peak(), dwell=D, start_utc=T0, reporter_id="AC0G/T7", frame_s=0.15,
+                 duration_s=11.6, phase=(None, 0.0058), matched_key="", engineering={})
+    assert r["engineering"]["arrival_phase_s"] == ""

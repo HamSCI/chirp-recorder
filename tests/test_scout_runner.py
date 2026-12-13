@@ -144,6 +144,11 @@ def codar_frames(n, *, f0_hz, bin_hz, n_bins, frame_s=0.15, seed=1):
 
 
 def test_dwell_writes_sweeps_and_one_dwell_row():
+    """scout-2: the fold nominates the CODAR on this first visit and holds it
+    (no fold row until it repeats); the line search's streak of it drops as
+    the fold peak's duplicate, so the dwell writes no sweep row.  Which seed
+    family takes it, -25734 or its neighbour -22058, the synthetic frames'
+    26-bin smear leaves open; R14's 15 % covers either."""
     s = fine_settings(dwell_s=45.0, min_frames=100)
     clock = Clock()
     n_bins = int(s.fine_span_hz / s.fine_bin_hz)
@@ -157,17 +162,16 @@ def test_dwell_writes_sweeps_and_one_dwell_row():
     assert offsets[-1] < s.dwell_s
     after_settle = int(np.sum(offsets >= 0.5))
     assert dwell is not None and dwell["n_frames"] == after_settle
-    assert dwell["view"] == "fine" and dwell["n_streaks"] == 1
+    assert sweeps == []
+    assert dwell["view"] == "fine" and dwell["n_streaks"] == 0
     assert dwell["noise_db"] == pytest.approx(-100.0, abs=0.3)
     assert dwell["frame_s"] == pytest.approx(0.15, rel=0.02)
-    assert dwell["engineering"]["time_source"] == "gps_time"
-    assert len(sweeps) == 1
-    r = sweeps[0]
-    assert r["rate_hz_per_s"] == pytest.approx(-25730.0, rel=0.01)
-    assert r["period_s"] == pytest.approx(1.0, rel=0.01)
-    assert r["centre_hz"] == pytest.approx(4.4629e6, abs=2000)
-    assert r["matched_key"] == "" and r["engineering"]["time_source"] == "gps_time"
-    json.dumps(r)
+    e = dwell["engineering"]
+    assert e["time_source"] == "gps_time" and e["fold"] == "ok"
+    assert e["streaks_found"] == "1" and e["dropped_fold_duplicate"] == "1"
+    assert e["n_nominated"] == "1" and e["n_confirmed"] == "0"
+    ((key, freq),) = list(scout.pending)
+    assert key in ("-25734@1", "-22058@1") and 4.4500e6 <= freq <= 4.4772e6
     json.dumps(dwell)
 
 
@@ -185,7 +189,8 @@ def test_dwell_without_gps_time_uses_monotonic_and_survives_nan():
     sweeps, dwell = make_scout(s, world, clock).run_dwell(d)
     assert dwell["engineering"]["time_source"] == "monotonic"
     assert dwell["engineering"]["frames_skipped"] == "1"
-    assert len(sweeps) == 1
+    # scout-2: no gps_time, no fold and no sweep rows at all (line search too).
+    assert sweeps == [] and dwell["engineering"]["fold"] == "skipped_no_gps"
 
 
 def test_starved_dwell_writes_nothing(caplog):
@@ -762,3 +767,181 @@ def test_radiod_unreachable_at_start_is_retried_with_backoff():
     scout.run(threading.Event(), max_dwells=1)
     assert tries == [0.0, 5.0, 15.0, 35.0]
     assert len(world.coarse()) == 1 and len(world.fine()) == 1
+
+
+# --- the fold (scout-2) -------------------------------------------------------
+
+AGL1 = dict(rate=-25733.913, lo=4.4376e6, hi=4.4634e6, period=1.0)
+
+
+def sweep_frames(n, *, f0_hz, bin_hz, n_bins, t0=0.0, shift_hz=0.0, frame_s=0.15,
+                 seed=1, rate, lo, hi, period):
+    """n frames of one sawtooth sweep whose phase runs on absolute time
+    (t0 + t), each stamped with gps_time; spacing jitters by 22 ms sd."""
+    rng = np.random.default_rng(seed)
+    out, t = [], 0.0
+    for _ in range(n):
+        dt = float(np.clip(rng.normal(frame_s, 0.022), 0.08, 0.25))
+        t += dt
+        out.append((dt, sweep_frame(rng, f0_hz=f0_hz, bin_hz=bin_hz, n_bins=n_bins,
+                                    t_s=t0 + t, frame_s=dt, rate=rate, lo=lo + shift_hz,
+                                    hi=hi + shift_hz, period=period),
+                    GPS0_NS + int(round((t0 + t) * 1e9))))
+    return out
+
+
+def visits(s, d, *specs, seed_kw=AGL1):
+    """A scout and a world whose nth fine delivery is the nth spec's frames
+    (each spec a dict of sweep_frames keywords)."""
+    clock = Clock()
+    n_bins = int(s.fine_span_hz / s.fine_bin_hz)
+    f0 = d.centre_hz - n_bins * s.fine_bin_hz / 2
+    queue = [sweep_frames(75, f0_hz=f0, bin_hz=s.fine_bin_hz, n_bins=n_bins,
+                          seed=i + 1, **{**seed_kw, **sp}) for i, sp in enumerate(specs)]
+    world = World(s, clock, lambda st, f: queue.pop(0))
+    return make_scout(s, world, clock)
+
+
+D486 = Dwell("fine", 4.86e6, 2.0e6, 150.0, "band")
+
+
+def test_fine_dwell_folds_and_holds_first_sighting():
+    s = fine_settings()
+    scout = visits(s, D486, {})
+    sweeps, dwell = scout.run_dwell(D486)
+    assert sweeps == []
+    e = dwell["engineering"]
+    assert e["fold"] == "ok" and e["n_families"] == "18"
+    assert int(e["n_nominated"]) >= 1 and e["n_confirmed"] == "0"
+    assert dwell["detector_version"] == "scout-2"
+    keys = [k for k, _ in scout.pending]
+    assert "-25734@1" in keys
+
+
+def test_repeat_on_next_visit_emits_a_scout2_row():
+    s = fine_settings()
+    scout = visits(s, D486, {}, {"t0": 60.0})
+    assert scout.run_dwell(D486)[0] == []
+    sweeps, dwell = scout.run_dwell(D486)
+    assert len(sweeps) == 1
+    r = sweeps[0]
+    assert r["detector_version"] == "scout-2"
+    assert r["engineering"]["confirmed"] == "repeat"
+    assert r["engineering"]["source"] == "fold"
+    assert float(r["engineering"]["fold_sigma"]) >= 8
+    assert r["period_s"] == 1.0
+    assert r["rate_hz_per_s"] == pytest.approx(-25734, rel=0.01)
+    assert 4.4376e6 <= r["centre_hz"] <= 4.4634e6 + 3000
+    assert dwell["engineering"]["n_confirmed"] == "1"
+    assert dwell["engineering"]["dropped_fold_duplicate"] == "1"   # the line search's twin
+    assert dwell["n_streaks"] == 1
+    json.dumps(r)
+
+
+def test_repeat_beyond_ten_bins_does_not_confirm():
+    s = fine_settings()
+    scout = visits(s, D486, {}, {"t0": 60.0, "shift_hz": 11 * 150.0})
+    scout.run_dwell(D486)
+    first = {k: v for k, v in scout.pending}
+    sweeps, dwell = scout.run_dwell(D486)
+    assert sweeps == []
+    second = {k: v for k, v in scout.pending}
+    assert second["-25734@1"] - first["-25734@1"] == pytest.approx(11 * 150.0)
+    assert dwell["engineering"]["n_confirmed"] == "0"
+
+
+def test_dwell_without_gps_time_skips_the_fold():
+    s = fine_settings()
+    clock = Clock()
+    n_bins = int(s.fine_span_hz / s.fine_bin_hz)
+    f0 = D486.centre_hz - n_bins * s.fine_bin_hz / 2
+    queue = [sweep_frames(75, f0_hz=f0, bin_hz=150.0, n_bins=n_bins, seed=s_, t0=t0, **AGL1)
+             for s_, t0 in ((1, 0.0), (2, 60.0))]
+    dt, p, _ = queue[1][20]
+    queue[1][20] = (dt, p, None)
+    world = World(s, clock, lambda st, f: queue.pop(0))
+    scout = make_scout(s, world, clock)
+    scout.run_dwell(D486)
+    sweeps, dwell = scout.run_dwell(D486)
+    assert sweeps == []
+    assert dwell["engineering"]["time_source"] == "monotonic"
+    assert dwell["engineering"]["fold"] == "skipped_no_gps"
+    assert dwell["n_streaks"] == 0
+
+
+def test_row_carries_arrival_phase_for_a_seeded_family():
+    s = fine_settings()
+    scout = visits(s, D486, {}, {"t0": 60.0})
+    scout.run_dwell(D486)
+    (r,) = scout.run_dwell(D486)[0]
+    e = r["engineering"]
+    phase = float(e["arrival_phase_s"])
+    assert 0.0 <= phase < 1.0
+    assert float(e["phase_sigma_s"]) == pytest.approx(150.0 / 25733.913, rel=1e-6)
+    assert e["family"] == "-25734@1"
+
+
+def test_two_second_line_search_streak_yields_to_its_one_second_sibling(monkeypatch):
+    """An unseeded +40 kHz/s sweep at 1 s that the line search reads as 2 s:
+    its 1 s sibling scores at least 0.85 of the 2 s fold, so the row says 1 s."""
+    import dataclasses
+
+    import chirp_recorder.scout.runner as runner
+    real = runner.find_streaks
+
+    def doubled(*a, **k):
+        return [dataclasses.replace(x, period_s=2.0, n_sweeps=5, starts_s=x.starts_s[::2])
+                for x in real(*a, **k)]
+    monkeypatch.setattr(runner, "find_streaks", doubled)
+    s = fine_settings()
+    d = Dwell("fine", 9.33e6, 2.0e6, 150.0, "band")
+    scout = visits(s, d, {}, seed_kw=dict(rate=40000.0, lo=9.30e6, hi=9.34e6, period=1.0))
+    sweeps, dwell = scout.run_dwell(d)
+    assert len(sweeps) == 1
+    r = sweeps[0]
+    assert r["engineering"]["source"] == "line_search"
+    assert r["period_s"] == 1.0
+    assert r["rate_hz_per_s"] == pytest.approx(40000.0, rel=0.02)
+    assert r["detector_version"] == "scout-2"
+    assert r["engineering"]["line_search_period_s"] == "2.0"
+    assert 10 <= r["n_sweeps"] <= 12      # recounted at 1 s over the ~11 s of frames
+    scores = json.loads(r["engineering"]["sibling_scores"])
+    assert scores["1"] >= 0.85 * scores["2"]
+
+
+def test_a_repeat_across_neighbouring_families_emits_one_row(monkeypatch):
+    """R14: visit 1 folds the source as -22058@1, visit 2 as -25734@1 at the
+    same place: one row, in the repeat peak's own family."""
+    from hamsci_dsp.chirp.fold import Family, FoldPeak
+
+    import chirp_recorder.scout.runner as runner
+    fams = [Family(-22057.6, 1.0, 22058.0, "-22058@1"),
+            Family(-25733.9, 1.0, 25734.0, "-25734@1")]
+    order = list(fams)
+
+    def fake(power, u, *, f0_hz, bin_hz, **k):
+        fam = order.pop(0)
+        return [FoldPeak(fam, 4022, f0_hz + 4022 * bin_hz, 40.0, 5.0,
+                         {0.25: 10.0, 0.5: 20.0, 1.0: 40.0}, bin_hz)]
+    monkeypatch.setattr(runner, "fold_dwell", fake)
+    s = fine_settings()
+    scout = visits(s, D486, {}, {"t0": 60.0})
+    assert scout.run_dwell(D486)[0] == []
+    sweeps, dwell = scout.run_dwell(D486)
+    assert len(sweeps) == 1 and sweeps[0]["engineering"]["family"] == "-25734@1"
+    assert sweeps[0]["engineering"]["confirmed"] == "repeat"
+
+
+def test_a_failing_fold_writes_no_rows(monkeypatch, caplog):
+    import chirp_recorder.scout.runner as runner
+
+    def boom(*a, **k):
+        raise FloatingPointError("fold blew up")
+    monkeypatch.setattr(runner, "fold_dwell", boom)
+    s = fine_settings()
+    scout = visits(s, D486, {})
+    with caplog.at_level(logging.WARNING):
+        sweeps, dwell = scout.run_dwell(D486)
+    assert sweeps == [] and dwell is None
+    assert "fold failed" in caplog.text and "FloatingPointError" in caplog.text
+    assert not scout._fine_stale and len(scout.pending) == 0

@@ -6,6 +6,7 @@ seed transmitter that holds a given frequency.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 from hamsci_dsp.chirp.fold import Family, families_from_seed
@@ -16,9 +17,12 @@ _JOIN = 0.10          # families join within 10 % of rate
 _PERIOD_TOL = 1e-3
 
 
+@lru_cache(maxsize=8)
 def _codar(seed_path):
-    return [t for t in load_seed(seed_path).values()
-            if t.kind == "codar" and t.rate_hz_per_s]
+    """The seed's CODAR transmitters with a rate, read once per path: the
+    runner asks seed_band for every confirmed fold row."""
+    return tuple(t for t in load_seed(seed_path).values()
+                 if t.kind == "codar" and t.rate_hz_per_s)
 
 
 def seed_families(seed_path: Path | None = None) -> list[Family]:

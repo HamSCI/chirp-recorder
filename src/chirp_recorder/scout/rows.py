@@ -7,9 +7,12 @@ json.dumps needs no default hook.
 """
 from __future__ import annotations
 
+import json
+import math
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Sequence
 
+from hamsci_dsp.chirp.fold import FoldPeak
 from hamsci_dsp.chirp.scout_screen import (artefact_reason, match_key, persistent,
                                            reject_match)
 from hamsci_dsp.chirp.streaks import Streak
@@ -25,7 +28,7 @@ SUBHARMONIC_TOL = 0.01
 SUBHARMONIC_RATE_TOL = 0.05
 SUBHARMONIC_CENTRE_FRAC = 0.25
 
-DETECTOR_VERSION = "scout-1"
+DETECTOR_VERSION = "scout-2"
 SCHEMA_VERSION = 1
 
 
@@ -59,6 +62,38 @@ def sweep_row(s: Streak, *, dwell: Dwell, start_utc: datetime, reporter_id: str,
         "bin_hz": float(dwell.bin_hz), "frame_s": float(frame_s),
         "detector_version": DETECTOR_VERSION, "schema_version": SCHEMA_VERSION,
         "engineering": _eng(engineering),
+    }
+
+
+def fold_row(peak: FoldPeak, *, dwell: Dwell, start_utc: datetime, reporter_id: str,
+             frame_s: float, duration_s: float, phase: tuple, matched_key: str,
+             engineering: dict) -> dict:
+    """A sweep row for a fold peak.  ``centre_hz`` holds the peak's frequency:
+    where the transmitter stands at each whole period of UTC, not its band
+    centre.  ``phase`` is ``arrival_phase``'s (phase_s or None, sigma_s).
+    ``snr_db`` is 20·log10 of the fold sigma; ``n_sweeps`` the periods the
+    dwell's frames span."""
+    fam = peak.family
+    phase_s, sigma_s = phase
+    eng = {**engineering,
+           "fold_sigma": round(float(peak.sigma), 2),
+           "fold_freq_hz": float(peak.freq_hz),
+           "arrival_phase_s": "" if phase_s is None else round(float(phase_s), 6),
+           "phase_sigma_s": float(sigma_s),
+           "family": fam.key,
+           "null_ratio": round(float(peak.null_ratio), 3),
+           "period_scores": json.dumps({f"{p:g}": round(float(v), 2)
+                                        for p, v in peak.period_scores.items()})}
+    return {
+        "time": _iso(start_utc), "reporter_id": reporter_id, "view": dwell.view,
+        "centre_hz": float(peak.freq_hz), "span_hz": float(fam.sweep_bw_hz),
+        "rate_hz_per_s": float(fam.rate_hz_s), "period_s": float(fam.period_s),
+        "duration_s": float(duration_s), "snr_db": 20.0 * math.log10(max(peak.sigma, 1e-12)),
+        "n_sweeps": int(round(duration_s / fam.period_s)), "fit_score": None,
+        "clipped": False, "matched_key": matched_key,
+        "bin_hz": float(dwell.bin_hz), "frame_s": float(frame_s),
+        "detector_version": DETECTOR_VERSION, "schema_version": SCHEMA_VERSION,
+        "engineering": _eng(eng),
     }
 
 

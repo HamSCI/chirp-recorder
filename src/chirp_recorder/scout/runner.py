@@ -10,6 +10,12 @@ lock, so no frame is buffered.  A row's times come from radiod's
 ``gps_time`` when every frame of the dwell carries one, else from packet
 arrival on the monotonic clock; ``engineering["time_source"]`` says which.
 
+The fine view also keeps its frames and folds them over the HFRNet seed's
+sweep families on radiod's gps_time (``_fold_rows``; bookkeeping in
+``foldview``).  A fold peak becomes a sweep row only when the next visit
+repeats it.  A fine dwell without gps_time on every frame folds nothing and
+writes no sweep rows.
+
 Every stream gets ka9q's default lifetime and ``stop()`` on every exit path,
 so a crashed scout leaves no channel behind past ~20 s.
 """
@@ -25,12 +31,18 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
+from hamsci_dsp.chirp.fold import GPS_UNIX, Family, arrival_phase, fold_dwell, whiten
+from hamsci_dsp.chirp.scout_screen import match_key, reject_match
 from hamsci_dsp.chirp.streaks import BinBackground, Dash, Streak, find_streaks, frame_dashes
 
 from chirp_recorder.core.writer import ROWS_KEEP_DAYS, _json_default
+from chirp_recorder.scout.families import seed_band, seed_families
+from chirp_recorder.scout.foldview import (Pending, drop_shadows, duplicates_fold,
+                                           is_long_period, peak_streak, scores_json,
+                                           sibling_period)
 from chirp_recorder.scout.plan import Dwell, DwellCycle
 from chirp_recorder.scout.published import Published, load_published
-from chirp_recorder.scout.rows import dwell_row, screen, sweep_row
+from chirp_recorder.scout.rows import dwell_row, fold_row, screen, sweep_row
 from chirp_recorder.scout.settings import ScoutSettings
 
 log = logging.getLogger(__name__)
@@ -106,12 +118,16 @@ class _Accum:
     Dashes are stamped with their frame's index; ``result`` restamps them
     with the frame times once the dwell knows its time source.  Frames that
     arrive within SETTLE_S of ``settle_from`` or after ``deadline`` (both on
-    the monotonic clock) are discarded.
+    the monotonic clock) are discarded.  With ``keep_power`` (the fine view
+    only: the fold needs the frames) each accepted frame's cleaned power row
+    stays too, as float32.
     """
 
     def __init__(self, dwell: Dwell, cost: ViewCost, *, settle_from: float,
-                 deadline: Optional[float]):
+                 deadline: Optional[float], keep_power: bool = False):
         self.dwell, self.cost = dwell, cost
+        self.keep_power = keep_power
+        self.power: list[np.ndarray] = []
         self.settle_from, self.deadline = settle_from, deadline
         self.bg: Optional[BinBackground] = None
         self.n_bins = 0
@@ -159,6 +175,8 @@ class _Accum:
         self.gps.append(int(g) if g else None)
         self.mono.append(arrival)
         self.medians.append(float(np.median(p)))
+        if self.keep_power:
+            self.power.append(p.astype(np.float32))
 
     @property
     def n_frames(self) -> int:
@@ -177,6 +195,15 @@ class _Accum:
             return (g - g[0]).astype(float) * 1e-9, "gps_time"
         m = np.array(self.mono, dtype=float)
         return m - m[0], "monotonic"
+
+    def utc_s(self) -> Optional[np.ndarray]:
+        """Each frame's absolute UTC seconds from radiod's gps_time, or None
+        when any frame lacks one.  The fold's phase depends on the absolute
+        value; host time never stands in."""
+        if not self.gps or any(g is None for g in self.gps):
+            return None
+        g = np.array(self.gps, dtype=np.int64)
+        return (g // 10**9 + GPS_UNIX).astype(float) + (g % 10**9).astype(float) * 1e-9
 
     def streaks(self, *, guard: bool = False) -> tuple[list[Streak], float, str, str]:
         """The line search over this dwell's dashes: (streaks, frame_s,
@@ -417,6 +444,8 @@ class Scout:
         self._backoff = _Backoff(monotonic)
         self._rate_checked = False
         self.fatal: Optional[str] = None
+        self.pending = Pending()
+        self._families: Optional[list[Family]] = None
 
     # -- channels
 
@@ -518,11 +547,13 @@ class Scout:
     # -- rows
 
     def _rows(self, acc: _Accum, *, start_utc: datetime, duration_s: float,
-              cost: ViewCost, min_frames: int) -> tuple[list[dict], Optional[dict], list, str]:
+              cost: ViewCost, min_frames: int, fold: bool = False
+              ) -> tuple[list[dict], Optional[dict], list, str]:
         """(sweep rows, dwell row, screened streaks, outcome).  Outcome
         "starved" (fewer than min_frames non-burst frames) and "search_error"
         give ([], None, [], outcome): a dwell row claims the scout listened,
-        and neither dwell could."""
+        and neither dwell could.  So does "fold_error", a fold that raised.  With ``fold`` (the fine view) the rows come
+        from ``_fold_rows``, and the dwell row's n_streaks counts sweep rows."""
         d = acc.dwell
         counts = ", ".join(f"{k} {v}" for k, v in acc.counts.items())
         if acc.n_used < min_frames:
@@ -539,11 +570,21 @@ class Scout:
                                  min_sweeps=cost.min_sweeps, min_fit=cost.min_fit,
                                  min_span_hz=cost.min_span_hz)
         sweeps = []
-        for s, key, eng in passed:
-            sweeps.append(sweep_row(s, dwell=d, start_utc=start_utc,
-                                    reporter_id=self.reporter_id, frame_s=frame_s,
-                                    matched_key=key,
-                                    engineering={**eng, "time_source": source}))
+        fold_eng: dict = {}
+        if fold:
+            try:
+                sweeps, fold_eng = self._fold_rows(acc, passed, start_utc=start_utc,
+                                                   frame_s=frame_s, source=source)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("dwell dropped: %s %.3f MHz, fold failed (%s: %s); no rows (%s)",
+                            d.view, d.centre_hz / 1e6, type(exc).__name__, exc, counts)
+                return [], None, [], "fold_error"
+        else:
+            for s, key, eng in passed:
+                sweeps.append(sweep_row(s, dwell=d, start_utc=start_utc,
+                                        reporter_id=self.reporter_id, frame_s=frame_s,
+                                        matched_key=key,
+                                        engineering={**eng, "time_source": source}))
         age = (None if self.published.fetched_at is None
                else round(self._now() - self.published.fetched_at))
         eng = {"time_source": source, "reason": d.reason, "streaks_found": len(found),
@@ -551,12 +592,89 @@ class Scout:
                "published_source": self.published.source,
                "published_age_s": "" if age is None else age,
                "rate_min_hz_s": cost.rate_min_hz_s, "rate_max_hz_s": cost.rate_max_hz_s,
-               "min_span_hz": cost.min_span_hz, "bin_hz": d.bin_hz}
+               "min_span_hz": cost.min_span_hz, "bin_hz": d.bin_hz, **fold_eng}
         row = dwell_row(dwell=d, start_utc=start_utc, reporter_id=self.reporter_id,
                         frame_s=frame_s, duration_s=duration_s, n_frames=acc.n_used,
-                        noise_db=float(np.median(acc.medians)), n_streaks=len(passed),
+                        noise_db=float(np.median(acc.medians)),
+                        n_streaks=len(sweeps) if fold else len(passed),
                         engineering=eng)
         return sweeps, row, passed, "ok"
+
+    def _seed_families(self) -> list[Family]:
+        if self._families is None:
+            self._families = seed_families()
+        return self._families
+
+    def _fold_rows(self, acc: _Accum, passed: list, *, start_utc: datetime,
+                   frame_s: float, source: str) -> tuple[list[dict], dict]:
+        """The fine dwell's sweep rows and the dwell row's fold fields.
+
+        Without gps_time on every frame nothing folds and nothing is
+        reported, the line search's streaks included.  Otherwise the frames
+        fold over the seed families; a peak that repeats a pending nomination
+        emits a fold row (``confirmed = "repeat"``), and every peak becomes a
+        pending for the next visit.  A line-search streak that duplicates a
+        fold peak drops; the rest emit as line-search rows, a 2 s or 3 s one
+        after its 1 s and 0.5 s siblings have folded."""
+        d = acc.dwell
+        fams = self._seed_families()
+        u = acc.utc_s()
+        if u is None or source != "gps_time":
+            return [], {"fold": "skipped_no_gps", "n_families": len(fams),
+                        "n_nominated": 0, "n_confirmed": 0}
+        power = np.stack(acc.power)
+        peaks = fold_dwell(power, u, f0_hz=acc.f0_hz, bin_hz=d.bin_hz, families=fams,
+                           nominate_sigma=self.s.nominate_sigma,
+                           null_contrast=self.s.null_contrast)
+        peaks, n_shadow = drop_shadows(peaks)
+        tol = self.s.repeat_bins * d.bin_hz
+        confirmed = self.pending.visit(peaks, lo_hz=acc.f0_hz,
+                                       hi_hz=acc.f0_hz + acc.n_bins * d.bin_hz,
+                                       tol_hz=tol, now=self._mono())
+        duration = float(u[-1] - u[0]) + frame_s
+        rows: list[dict] = []
+        for peak, ok in zip(peaks, confirmed):
+            if not ok:
+                continue
+            lo = seed_band(peak.family, peak.freq_hz)
+            n_sweeps = int(round(duration / peak.family.period_s))
+            as_streak = peak_streak(peak, lo, n_sweeps)
+            eng: dict = {"time_source": source, "source": "fold", "confirmed": "repeat"}
+            rej = reject_match(as_streak, self.published.rejects)
+            if rej:
+                eng["local_reject"] = rej
+            rows.append(fold_row(peak, dwell=d, start_utc=start_utc,
+                                 reporter_id=self.reporter_id, frame_s=frame_s,
+                                 duration_s=duration, phase=arrival_phase(peak, lo),
+                                 matched_key=match_key(as_streak, self.published.chirps),
+                                 engineering=eng))
+        n_dup = 0
+        z = None
+        for s, key, eng in passed:
+            if duplicates_fold(s, peaks, tol):
+                n_dup += 1
+                continue
+            eng = {**eng, "time_source": source, "source": "line_search"}
+            if is_long_period(s):
+                if z is None:
+                    z = whiten(power)
+                period, scores = sibling_period(z, u, s, f0_hz=acc.f0_hz,
+                                                bin_hz=d.bin_hz, tol_hz=tol)
+                eng["sibling_scores"] = scores_json(scores)
+                if period != s.period_s:
+                    # The 2 s / 3 s sweep count and starts no longer fit:
+                    # recount for the new period and keep only the first start.
+                    eng["line_search_period_s"] = s.period_s
+                    s = replace(s, period_s=period,
+                                n_sweeps=int(round(duration / period)),
+                                starts_s=s.starts_s[:1])
+                    key = match_key(s, self.published.chirps)
+            rows.append(sweep_row(s, dwell=d, start_utc=start_utc,
+                                  reporter_id=self.reporter_id, frame_s=frame_s,
+                                  matched_key=key, engineering=eng))
+        return rows, {"fold": "ok", "n_families": len(fams), "n_nominated": len(peaks),
+                      "n_confirmed": sum(confirmed), "dropped_fold_shadow": n_shadow,
+                      "dropped_fold_duplicate": n_dup}
 
     def run_dwell(self, dwell: Dwell) -> tuple[list[dict], Optional[dict]]:
         """Listen on the fine channel for dwell_s; return (sweep rows, dwell
@@ -566,7 +684,8 @@ class Scout:
         dwell = replace(dwell, centre_hz=round(dwell.centre_hz / dwell.bin_hz) * dwell.bin_hz)
         start_utc = self._utcnow()
         t0 = self._mono()
-        acc = _Accum(dwell, FINE, settle_from=t0, deadline=t0 + self.s.dwell_s)
+        acc = _Accum(dwell, FINE, settle_from=t0, deadline=t0 + self.s.dwell_s,
+                     keep_power=True)
         with self._fine_lock:
             self._fine_acc = acc
         try:
@@ -583,7 +702,7 @@ class Scout:
             return [], None
         sweeps, row, _, outcome = self._rows(acc, start_utc=start_utc,
                                              duration_s=self.s.dwell_s, cost=FINE,
-                                             min_frames=self.s.min_frames)
+                                             min_frames=self.s.min_frames, fold=True)
         if outcome == "starved":
             self._fine_stale = True
         return sweeps, row
