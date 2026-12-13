@@ -61,9 +61,21 @@ transmitters = ["AGL1"]
 # # seconds between fine spectrum polls.
 # fine_poll_s = 0.15
 # # seconds the fine window stays on one target.
-# dwell_s = 45.0
+# dwell_s = 12.0
 # # fewest frames a dwell needs before it writes a scout_dwell row.
-# min_frames = 100
+# min_frames = 50
+# # seconds the fine window stays on one survey window.
+# survey_dwell_s = 10.0
+# # survey cadence floor, as a fraction of the targeted cadence, in (0, 1].
+# survey_floor = 0.3333333333333333
+# # Hz the survey steps over.
+# survey_span_hz = 64800000.0
+# # fold score a peak needs to be nominated; at least 4.
+# nominate_sigma = 8.0
+# # factor by which a peak must beat the null periods at the same rate.
+# null_contrast = 1.5
+# # bins within which a nomination must repeat on the next visit.
+# repeat_bins = 10
 # # fine window centres, MHz, one per CODAR band.
 # targets_mhz = [4.86, 9.33, 13.50, 16.15, 25.40]
 # # hosts that publish the known chirp list.

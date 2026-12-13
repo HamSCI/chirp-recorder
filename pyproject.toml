@@ -18,7 +18,7 @@ dependencies = [
     # SpectrumStream a lifetime, so a crashed scout leaves no channel behind.
     "ka9q-python>=3.29.0",
     # >=0.11 adds chirp.streaks and chirp.scout_screen (the scout).
-    "hamsci-dsp>=0.11.0",
+    "hamsci-dsp>=0.16.0",
     # Sink writer (hs_uploader.sink.Writer).  The writer falls back to
     # sigmond.hamsci_sink when this does not import.
     "hs-uploader>=0.1.0",

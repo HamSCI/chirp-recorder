@@ -31,8 +31,14 @@ class ScoutSettings:
     fine_span_hz: float = 2.0e6
     fine_bin_hz: float = 150.0
     fine_poll_s: float = 0.15
-    dwell_s: float = 45.0
-    min_frames: int = 100
+    dwell_s: float = 12.0
+    min_frames: int = 50
+    survey_dwell_s: float = 10.0
+    survey_floor: float = 1 / 3
+    survey_span_hz: float = 64.8e6
+    nominate_sigma: float = 8.0
+    null_contrast: float = 1.5
+    repeat_bins: int = 10
     targets_mhz: tuple = DEFAULT_TARGETS_MHZ
     public_hosts: tuple = DEFAULT_HOSTS
     refresh_s: float = 3600.0
@@ -40,7 +46,9 @@ class ScoutSettings:
 
 
 _FLOATS = ("nyquist_hz", "coarse_bin_hz", "coarse_poll_s", "coarse_window_s",
-           "fine_span_hz", "fine_bin_hz", "fine_poll_s", "dwell_s", "refresh_s")
+           "fine_span_hz", "fine_bin_hz", "fine_poll_s", "dwell_s", "refresh_s",
+           "survey_dwell_s", "survey_floor", "survey_span_hz", "nominate_sigma",
+           "null_contrast")
 
 
 def _is_num(v) -> bool:
@@ -54,7 +62,7 @@ def scout_settings(cfg: InstanceConfig) -> ScoutSettings:
     if not isinstance(tbl, dict):
         raise ConfigError("[scout] must be a table")
     known = set(_FLOATS) | {"enabled", "status", "min_frames", "targets_mhz",
-                            "public_hosts", "state_dir"}
+                            "public_hosts", "state_dir", "repeat_bins"}
     for k in tbl:
         if k not in known:
             errs.append(f"[scout] unknown key {k!r}")
@@ -73,6 +81,17 @@ def scout_settings(cfg: InstanceConfig) -> ScoutSettings:
             errs.append(f"[scout] {k} = {v!r} must be a positive number")
             v = getattr(base, k)
         vals[k] = float(v)
+    if not 0 < vals["survey_floor"] <= 1:
+        errs.append(f"[scout] survey_floor = {vals['survey_floor']!r} must be in (0, 1]")
+        vals["survey_floor"] = base.survey_floor
+    if vals["nominate_sigma"] < 4:
+        errs.append(f"[scout] nominate_sigma = {vals['nominate_sigma']!r} must be >= 4")
+        vals["nominate_sigma"] = base.nominate_sigma
+    v = tbl.get("repeat_bins", base.repeat_bins)
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        errs.append(f"[scout] repeat_bins = {v!r} must be a whole number >= 1")
+        v = base.repeat_bins
+    vals["repeat_bins"] = v
     v = tbl.get("min_frames", base.min_frames)
     if isinstance(v, bool) or not isinstance(v, int) or v < 1:
         errs.append(f"[scout] min_frames = {v!r} must be a whole number >= 1")

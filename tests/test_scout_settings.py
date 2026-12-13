@@ -28,7 +28,7 @@ def test_defaults_when_no_scout_table(tmp_path):
     s = scout_settings(cfg)
     assert s == ScoutSettings(status="omni-status.local",
                               state_dir=cfg.output_dir / "scout")
-    assert not s.enabled and s.nyquist_hz == 64.8e6 and s.dwell_s == 45.0
+    assert not s.enabled and s.nyquist_hz == 64.8e6 and s.dwell_s == 12.0
     assert s.targets_mhz == (4.86, 9.33, 13.50, 16.15, 25.40)
     assert s.public_hosts[0] == "https://db2.wspr.live"
 
@@ -67,3 +67,19 @@ def test_no_channel_enabled_is_an_error_disabled_is_allowed(tmp_path):
     s = scout_settings(SimpleNamespace(
         raw={"scout": {"enabled": True, "status": "s.local"}}, **base))
     assert s.status == "s.local"
+
+
+def test_new_settings_defaults_and_validation(tmp_path):
+    s = scout_settings(cfg_for(tmp_path))
+    assert (s.dwell_s, s.survey_dwell_s, s.survey_floor, s.survey_span_hz) == (
+        12.0, 10.0, 1 / 3, 64.8e6)
+    assert (s.nominate_sigma, s.null_contrast, s.repeat_bins, s.min_frames) == (
+        8.0, 1.5, 10, 50)
+    for bad in ("survey_floor = 0", "survey_floor = 1.5", "nominate_sigma = 3",
+                "repeat_bins = 0", "repeat_bins = 2.5", "survey_dwell_s = -1",
+                "null_contrast = 0", "survey_span_hz = 0"):
+        with pytest.raises(ConfigError):
+            scout_settings(cfg_for(tmp_path, f"\n[scout]\n{bad}\n"))
+    s = scout_settings(cfg_for(tmp_path, "\n[scout]\nsurvey_floor = 1\nnominate_sigma = 6\n"
+                               "repeat_bins = 5\n"))
+    assert s.survey_floor == 1.0 and s.nominate_sigma == 6.0 and s.repeat_bins == 5

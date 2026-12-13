@@ -144,7 +144,7 @@ def codar_frames(n, *, f0_hz, bin_hz, n_bins, frame_s=0.15, seed=1):
 
 
 def test_dwell_writes_sweeps_and_one_dwell_row():
-    s = fine_settings()
+    s = fine_settings(dwell_s=45.0, min_frames=100)
     clock = Clock()
     n_bins = int(s.fine_span_hz / s.fine_bin_hz)
     d = Dwell("fine", 4.86e6, s.fine_span_hz, s.fine_bin_hz, "band")
@@ -612,7 +612,7 @@ def test_wide_coarse_sweep_writes_a_sweep_row_and_no_dwell_row():
 
 
 def test_coarse_window_below_half_its_frames_writes_nothing(caplog):
-    s = coarse_settings()
+    s = coarse_settings(dwell_s=45.0)
     clock = Clock()
     # 100 frames (40 s) in a window of 86 s at 0.4 s polls: 215 promised, 108 needed
     frames = coarse_sweep_frames(s, 100, lo=11.0e6, hi=13.5e6, rate=1.0e6, period=5.0)
