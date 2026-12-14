@@ -979,3 +979,34 @@ def test_a_failing_fold_writes_no_rows(monkeypatch, caplog):
     assert sweeps == [] and dwell is None
     assert "fold failed" in caplog.text and "FloatingPointError" in caplog.text
     assert not scout._fine_stale and len(scout.pending) == 0
+
+
+def test_a_gap_in_the_frames_leaves_the_frame_spacing_and_distinct_streaks_alone():
+    """66 frames over 30 s: 65 at 0.15 s, then a 20 s gap.  The mean spacing
+    reads 0.46 s, an 11.8 kHz smear at -25734 Hz/s, and would mark as
+    duplicates streaks 4.5 and 8 kHz past a fold peak's band.  The line
+    search and duplicates_fold take the median spacing, 0.15 s (3.9 kHz)."""
+    from hamsci_dsp.chirp.fold import Family, FoldPeak
+    from hamsci_dsp.chirp.streaks import Streak
+
+    from chirp_recorder.scout.foldview import duplicates_fold
+    from chirp_recorder.scout.runner import FINE, _Accum
+    acc = _Accum(Dwell("fine", 4.46e6, 300e3, 150.0, "band"), FINE,
+                 settle_from=0.0, deadline=None)
+    t_ns = [int(i * 0.15e9) for i in range(65)] + [int(29.75e9)]
+    acc.gps, acc.mono = [1_000_000_000_000 + t for t in t_ns], [t * 1e-9 for t in t_ns]
+    _, frame_s, source, _ = acc.streaks()
+    assert source == "gps_time"
+    assert frame_s == pytest.approx(0.15)
+
+    agl = Family(-25733.9, 1.0, 25734.0, "-25734@1")
+    top = 4.4634e6                      # the fold peak: band 4.4376-4.4634 MHz
+    peaks = [FoldPeak(agl, 0, top, 40.0, 5.0, {}, 150.0)]
+    tol = 10 * 150.0
+
+    def streak(band_lo_hz):
+        return Streak(band_lo_hz + 12_867.0, 25_734.0, -25_700.0, 1.0, None, 30.0, 10,
+                      0.9, False, ())
+    assert duplicates_fold(streak(top - 25_734.0), peaks, tol, frame_s=frame_s)
+    for past in (6_000.0, 9_500.0):     # band edge less tol: 4.5 and 8 kHz clear
+        assert not duplicates_fold(streak(top + past), peaks, tol, frame_s=frame_s), past

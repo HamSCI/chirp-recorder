@@ -210,7 +210,11 @@ class _Accum:
         time_source, error).  With ``guard`` a failing search returns no
         streaks and its error instead of raising."""
         t, source = self.times()
-        frame_s = float(np.mean(np.diff(t))) if t.size >= 2 else 0.0
+        # The median of the positive steps: a gap or a repeated stamp must not
+        # stretch the frame spacing, which also sets duplicates_fold's smear.
+        steps = np.diff(t)
+        steps = steps[steps > 0]
+        frame_s = float(np.median(steps)) if steps.size else 0.0
         if t.size < 2 or frame_s <= 0:
             return [], frame_s, source, ""
         dashes = [replace(d, t_s=float(t[int(d.t_s)])) for d in self.dashes]
