@@ -25,6 +25,7 @@ Six differences in behaviour (2026-11-22; docs/SWEEP-TIMING.md), marked
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -51,6 +52,23 @@ from chirp_recorder.physics.trace import (
 log = logging.getLogger(__name__)
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def group_range_window_km(range_min_km: float, range_max_km: float,
+                          ground_distance_km: float) -> tuple[float, float]:
+    """The group-range search window for a transmitter at ``ground_distance_km``.
+
+    [physics] range_min_km and range_max_km name the window at zero ground
+    distance, where codar-sounder used them: there group range P = 2h, so
+    200-800 km means virtual heights of 100-400 km.  A sky-wave echo from a
+    transmitter D away travels at least D, so for the same heights the
+    one-hop mirror model (invert.virtual_height_km) gives
+    P = sqrt(D^2 + (2h)^2) = sqrt(D^2 + range^2) at each edge.  At D = 0 this
+    is the configured window.  Multi-hop returns stay outside it, as before.
+    (AC0G-B4, 2026-12-13: transmitters 1006-2600 km away searched 200-800 km
+    and found only noise.)"""
+    d2 = ground_distance_km ** 2
+    return math.sqrt(d2 + range_min_km ** 2), math.sqrt(d2 + range_max_km ** 2)
 
 
 class PhysicsJsonlWriter(JsonlWriter):
@@ -107,8 +125,8 @@ class TransmitterPipeline:
         self.radiod_status_dns = radiod_status_dns
         self.sample_rate_hz = sample_rate_hz
         self.coherent_seconds = coherent_seconds
-        self.range_min_km = range_min_km
-        self.range_max_km = range_max_km
+        self.range_min_km, self.range_max_km = group_range_window_km(
+            range_min_km, range_max_km, self.ground_distance_km)
         self.snr_threshold_db = snr_threshold_db
         self.max_peaks_per_cpi = max_peaks_per_cpi
         self.host_call = host_call
@@ -120,9 +138,10 @@ class TransmitterPipeline:
             output_root=output_dir, radiod_id=radiod_id, station_id=self.station_id)
         log.info(
             "physics pipeline: tx=%s freq=%d Hz kappa=%.1f Hz/s BW=%.0f Hz "
-            "TX-RX dist=%.1f km tdma_offset=%d samples",
+            "TX-RX dist=%.1f km tdma_offset=%d samples window=%.0f-%.0f km",
             self.station_id, self.center_freq_hz, self.sweep_rate_hz_per_s,
-            self.sweep_bw_hz, self.ground_distance_km, self.tdma_offset_samples)
+            self.sweep_bw_hz, self.ground_distance_km, self.tdma_offset_samples,
+            self.range_min_km, self.range_max_km)
 
     def replica_start_samples(self, cpi_start_ns: int) -> float:
         """The CPI sample at this TX's sweep onset (make_replica's

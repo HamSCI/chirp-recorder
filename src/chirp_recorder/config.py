@@ -112,7 +112,10 @@ def _number(v: Any, what: str, lo: float, hi: float, errs: list[str]) -> Optiona
 # km), 10 dB passes 20 peaks where the old 5 dB passed 18; white noise passes
 # none at either (largest noise peak 2.05 dB).  tasks/chirp-registry/tdma-sign
 # r2-false-alarm*.txt.
-PHYSICS_DEFAULTS = {"enabled": True, "coherent_seconds": 60, "range_min_km": 200,
+# range_min_km / range_max_km name the group-range window at zero ground
+# distance (virtual heights 100-400 km); each transmitter searches the same
+# heights at its own distance (physics.pipeline.group_range_window_km).
+PHYSICS_DEFAULTS ={"enabled": True, "coherent_seconds": 60, "range_min_km": 200,
                     "range_max_km": 800, "snr_threshold_db": 10.0,
                     "max_peaks_per_cpi": 4, "clutter_window": 20}
 

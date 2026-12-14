@@ -295,3 +295,63 @@ def test_a_sweep_shorter_than_its_period_runs_no_physics(
     assert len(w) == 1 and "TX1" in w[0] and "shorter than its period" in w[0]
     assert all(o == PhysicsOut([], []) for o in outs)
     assert not list(tmp_path.rglob("*.jsonl"))
+
+
+# --- the search window follows the ground distance (2026-12-14) ---------------
+# AC0G-B4, 2026-12-13: every SGRV/OBSP/HBSP peak sat at 233-408 km while the
+# transmitters are 1006-1081 km away; a sky-wave echo travels at least the
+# ground distance, so the fixed 200-800 km window held only noise and the
+# inversion refused every peak.
+
+def test_the_window_is_the_configured_one_at_zero_ground_distance():
+    from chirp_recorder.physics.pipeline import group_range_window_km
+    assert group_range_window_km(200.0, 800.0, 0.0) == pytest.approx((200.0, 800.0))
+
+
+def test_the_window_holds_the_same_heights_at_a_distant_transmitter():
+    """One-hop mirror model: P = sqrt(D^2 + (2h)^2), so the heights the
+    zero-distance window names (100-400 km) span 1019.8-1280.6 km at 1000 km."""
+    from chirp_recorder.physics.pipeline import group_range_window_km
+    lo, hi = group_range_window_km(200.0, 800.0, 1000.0)
+    assert lo == pytest.approx((1000.0**2 + 200.0**2) ** 0.5)
+    assert hi == pytest.approx((1000.0**2 + 800.0**2) ** 0.5)
+
+
+def test_a_distant_transmitter_reads_its_echo_beyond_the_ground_distance(
+        tmp_path, physics_settings, split_into_intervals):
+    """A TX about 1000 km away, heard over a 1100 km group path (virtual height
+    about 230 km): the stopgap reads 1100 km and inverts it."""
+    from chirp_recorder.core.catalogue import Transmitter
+    from chirp_recorder.core.channels import ChannelPlan, groups_for
+    from conftest import PHYS_RX, phys_cpi
+    tx = Transmitter(id="TX1", kind="codar", centre_hz=4_463_000.0,
+                     rate_hz_per_s=-25_733.913, period_s=1.0, sweep_bw_hz=25_734.0,
+                     lat=PHYS_RX[0] - 9.0, lon=PHYS_RX[1])
+    plan = ChannelPlan("4.4630MHz", "radiod.local", 4_463_000.0, 64_000, groups_for([tx]))
+    x, start = phys_cpi(group_range_km=1100.0, noise_db=-10.0)
+    stop = _stop((plan, {"TX1": tx}), physics_settings, tmp_path)
+    spots = []
+    for iv, lab in split_into_intervals(x, start):
+        spots += stop.feed(iv, lab).spots
+    assert spots, "no physics row for a 1100 km path from a 1000 km transmitter"
+    rec = _records(tmp_path)[0]
+    assert rec["group_range_km"] == pytest.approx(1100.0, abs=15.0)
+    assert rec["group_range_km"] > rec["ground_distance_km"]
+
+
+def test_a_transmitter_without_a_measured_offset_runs_no_physics(
+        tmp_path, caplog, plan_and_txs, physics_settings, split_into_intervals):
+    """No measured TDMA offset: the replica would assume the sweep starts on
+    the UTC second, and a real offset of tens of ms moves every echo by c times
+    that.  So no physics for that transmitter, with one warning naming how to
+    measure it, rather than offset 0 by default."""
+    from conftest import phys_cpi
+    s = dict(physics_settings, tdma_offset_samples={})
+    x, start = phys_cpi()
+    with caplog.at_level(logging.WARNING):
+        stop = _stop(plan_and_txs, s, tmp_path)
+        outs = [stop.feed(iv, lab) for iv, lab in split_into_intervals(x, start)]
+    w = _warns(caplog)
+    assert len(w) == 1 and "TX1" in w[0] and "no measured TDMA offset" in w[0]
+    assert all(o == PhysicsOut([], []) for o in outs)
+    assert not list(tmp_path.rglob("*.jsonl"))

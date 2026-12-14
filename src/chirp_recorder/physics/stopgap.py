@@ -101,13 +101,25 @@ class PhysicsStopgap:
                         "its period (%.3f s), which the replica does not model",
                         tx.id, plan.name, tx.waveform().sweep_s, tx.period_s)
                     continue
+                if tx.id not in offsets:
+                    # Offset 0 would put the sweep start on the UTC second; a real
+                    # offset of tens of ms moves every echo by c times it, so the
+                    # window and the inversion would read noise (AC0G-B4,
+                    # 2026-12-13).  docs/SWEEP-TIMING.md: measure it first.
+                    log.warning(
+                        "physics off for %s on %s: no measured TDMA offset.  Measure "
+                        "it from chirp-recorder's arrival rows, (delay_ns - path "
+                        "delay) * sample_rate_hz / 1e9 mod one period, and set "
+                        "tdma_offset_samples for it in the channel block",
+                        tx.id, plan.name)
+                    continue
                 cfg = {"id": tx.id, "center_freq_hz": int(round(tx.centre_hz)),
                        "sweep_rate_hz_per_s": tx.rate_hz_per_s,
                        "sweep_bw_hz": tx.sweep_bw_hz,
                        "sweep_repetition_hz": 1.0 / tx.period_s,
                        "tx_lat_deg": tx.lat, "tx_lon_deg": tx.lon,
                        # onset phase after the UTC second (docs/SWEEP-TIMING.md)
-                       "tdma_offset_samples": int(offsets.get(tx.id, 0))}
+                       "tdma_offset_samples": int(offsets[tx.id])}
                 pipe = TransmitterPipeline(
                     receiver_lat=lat, receiver_lon=lon, radiod_id=radiod,
                     radiod_status_dns=plan.status, tx_config=cfg,
