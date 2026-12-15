@@ -22,6 +22,7 @@ import signal
 import socket
 import threading
 import time
+from concurrent.futures import Executor, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -75,8 +76,12 @@ class ChannelWorker(threading.Thread):
                  interval_s: float, reporter_id: str, version: str,
                  physics=None, position_source: str = "precise",
                  restart_delay_s: float = RESTART_DELAY_S,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 pool: Optional[Executor] = None):
         super().__init__(name=f"chirp-chan-{plan.name}", daemon=True)
+        # Detector threads shared by the instance's channels; None runs the
+        # groups one after another on this thread.
+        self.pool = pool
         self.plan = plan
         self.source_factory = source_factory
         self.tie = tie
@@ -95,7 +100,8 @@ class ChannelWorker(threading.Thread):
         self._lock = threading.Lock()
         self.last_interval_at: Optional[float] = None
         self._stats = {"delivered": 0, "failures": 0, "restarts": 0,
-                       "rows": 0, "spots": 0, "delay_basis": None, "t_level": None}
+                       "rows": 0, "spots": 0, "delay_basis": None, "t_level": None,
+                       "handle_s": None, "handle_max_s": 0.0}
 
     @property
     def stats(self) -> dict:
@@ -206,10 +212,22 @@ class ChannelWorker(threading.Thread):
             label = self.tie.label(iv)
         detector_version = f"chirp-recorder/{self.version}"
         duration = len(iv.samples) / self.plan.sample_rate_hz
+        t0 = time.perf_counter()
+        groups = list(self.plan.groups)
+
+        def detect(group):
+            return detect_group(iv.samples, fs=self.plan.sample_rate_hz,
+                                channel_centre_hz=self.plan.centre_hz, group=group)
+
+        # With a pool, the groups run in parallel (numpy and FFTW drop the GIL
+        # for the heavy work) while physics runs here.  Rows are still written
+        # in group order, then the spots, so the output matches the serial path.
+        futures = [self.pool.submit(detect, g) for g in groups] \
+            if self.pool is not None and groups else None
+        physics_out = self._physics(iv, label) if futures is not None else None
         n_rows = 0
-        for group in self.plan.groups:
-            result = detect_group(iv.samples, fs=self.plan.sample_rate_hz,
-                                  channel_centre_hz=self.plan.centre_hz, group=group)
+        for k, group in enumerate(groups):
+            result = futures[k].result() if futures is not None else detect(group)
             capture, arrivals = rows_for_group(
                 result, label=label, reporter_id=self.reporter_id,
                 radiod=self.plan.status, channel=self.plan.name, duration_s=duration,
@@ -230,22 +248,32 @@ class ChannelWorker(threading.Thread):
                     slow=a.slow))
             self.writer.put(capture, arrivals, phases)
             n_rows += len(arrivals) + 1
+        if futures is None:
+            physics_out = self._physics(iv, label)
         spots = 0
-        if self.physics is not None:
-            try:
-                out = self.physics.feed(iv, label)
-                if out.spots:
-                    self.writer.put(None, [], [], spots=out.spots)
-                    spots = len(out.spots)
-            except Exception as exc:  # noqa: BLE001 - physics never stops detection
-                log.warning("channel %s: physics failed: %s", self.plan.name, exc)
+        if physics_out:
+            self.writer.put(None, [], [], spots=physics_out)
+            spots = len(physics_out)
+        took = time.perf_counter() - t0
         with self._lock:
+            self._stats["handle_s"] = round(took, 3)
+            self._stats["handle_max_s"] = round(max(self._stats["handle_max_s"], took), 3)
             self._stats["delivered"] += 1
             self._stats["rows"] += n_rows
             self._stats["spots"] += spots
             self._stats["delay_basis"] = label.delay_basis
             self._stats["t_level"] = getattr(label, "t_level", None)
         self.last_interval_at = self._clock()
+
+    def _physics(self, iv, label) -> list:
+        """The interval's physics spots ([] without physics or on failure)."""
+        if self.physics is None:
+            return []
+        try:
+            return list(self.physics.feed(iv, label).spots or [])
+        except Exception as exc:  # noqa: BLE001 - physics never stops detection
+            log.warning("channel %s: physics failed: %s", self.plan.name, exc)
+            return []
 
 
 class Daemon:
@@ -280,6 +308,17 @@ class Daemon:
         self._stop_evt = threading.Event()
         self._hup = threading.Event()
         self._lock = threading.Lock()
+        self._pool: Optional[ThreadPoolExecutor] = None
+
+    def _detector_pool(self) -> Optional[ThreadPoolExecutor]:
+        """The instance's detector threads, made on first use; None when workers = 1."""
+        if self.cfg.workers <= 1:
+            return None
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=self.cfg.workers,
+                                            thread_name_prefix="chirp-detect")
+            log.info("detector pool: %d threads for the instance's groups", self.cfg.workers)
+        return self._pool
 
     # --- accessors ----------------------------------------------------------
 
@@ -325,12 +364,16 @@ class Daemon:
     def _start_worker(self, plan: ChannelPlan) -> ChannelWorker:
         tie = Tie(radiod_status=plan.status,
                   chain_delay_ns=chain_delay_from_env(radiod_id_for_status(plan.status)))
+        physics = self._physics_for(plan)
+        if physics is not None:
+            physics.pool = self._detector_pool()
         w = ChannelWorker(
             plan, source_factory=self.source_factory, tie=tie, writer=self._ensure_writer(),
             interval_s=self.cfg.interval_s, reporter_id=self.cfg.reporter_id,
-            version=__version__, physics=self._physics_for(plan),
+            version=__version__, physics=physics,
             position_source=self.cfg.position_source,
-            restart_delay_s=self.restart_delay_s, clock=self.clock)
+            restart_delay_s=self.restart_delay_s, clock=self.clock,
+            pool=self._detector_pool())
         self._workers.append(w)
         w.start()
         return w
@@ -468,11 +511,14 @@ class Daemon:
                 "refused_reason": self._refused.get(plan.name),
                 "delay_basis": w.stats["delay_basis"] if w else None,
                 "intervals": w.stats["delivered"] if w else 0,
+                "handle_s": w.stats.get("handle_s") if w else None,
+                "handle_max_s": w.stats.get("handle_max_s") if w else None,
             })
         return {"instance": self.cfg.key, "reporter_id": self.cfg.reporter_id,
                 "version": __version__, "position_source": self.cfg.position_source,
                 "interval_s": self.cfg.interval_s, "measuring_cost": self.measure,
-                "estimated_cost": self._admitted_estimated, "channels": chans}
+                "estimated_cost": self._admitted_estimated, "workers": self.cfg.workers,
+                "channels": chans}
 
     def timing_authority_applied(self) -> Optional[dict]:
         """The CLIENT-CONTRACT section 3 block: populated when every channel that
@@ -564,6 +610,9 @@ class Daemon:
             w.join(timeout=10)
             if w.is_alive():
                 log.warning("channel %s did not stop within 10 s", w.plan.name)
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
         if self._writer is not None:
             self._writer.close()
             self._writer = None

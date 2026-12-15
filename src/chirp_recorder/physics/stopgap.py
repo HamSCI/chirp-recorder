@@ -51,6 +51,9 @@ class PhysicsStopgap:
                  settings: dict, output_dir: Path, reporter_id: str, radiod: str,
                  host_call: str, host_grid: str):
         self.plan = plan
+        # The daemon's detector threads; with one, the transmitters of a CPI
+        # are dechirped in parallel.  None runs them one after another.
+        self.pool = None
         self.coherent_seconds = float(settings.get("coherent_seconds", 60))
         self.interval_s = settings.get("interval_s")
         self._need: Optional[int] = None
@@ -183,12 +186,20 @@ class PhysicsStopgap:
         failures: list[str] = []
         n = np.arange(samples.size)
         fs = float(self.plan.sample_rate_hz)
-        for pipe, shift_hz in self._pipes:
+
+        def one(pipe, shift_hz):
+            x = samples
+            if shift_hz:
+                x = (samples * np.exp(-2j * np.pi * shift_hz * n / fs)).astype(np.complex64)
+            return pipe.process_cpi(x, start, cpi_start_ns=start_ns)
+
+        # Each pipeline keeps its own state (clutter mask, writer), so they can
+        # run at once; results are taken in transmitter order either way.
+        futures = [self.pool.submit(one, p, s) for p, s in self._pipes] \
+            if self.pool is not None and len(self._pipes) > 1 else None
+        for k, (pipe, shift_hz) in enumerate(self._pipes):
             try:
-                x = samples
-                if shift_hz:
-                    x = (samples * np.exp(-2j * np.pi * shift_hz * n / fs)).astype(np.complex64)
-                path, rows = pipe.process_cpi(x, start, cpi_start_ns=start_ns)
+                path, rows = futures[k].result() if futures is not None else one(pipe, shift_hz)
             except Exception as exc:  # noqa: BLE001
                 failures.append(f"{pipe.station_id}: {exc}")
                 continue
