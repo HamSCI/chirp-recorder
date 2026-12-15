@@ -38,6 +38,8 @@ from typing import Optional
 
 import numpy as np
 
+from chirp_recorder.core import fft as _fft
+
 
 # Speed of light, km/s.  Matches core/invert.py — keep them in sync.
 C_KM_PER_S = 299_792.458
@@ -244,12 +246,12 @@ def dechirp(
     )
     dechirped = rx_matrix * np.conj(replica)
 
-    # FFT along the fast-time axis → range spectrum per sweep.
-    # Downcast to complex64 immediately: numpy's FFT returns complex128
-    # even for complex64 input, and we don't need the extra precision
-    # downstream (amplitude/phase statistics are well within complex64
-    # range).  Halves the per-CPI memory footprint of `range_spectrum`.
-    range_spectrum = np.fft.fft(dechirped, axis=1).astype(np.complex64)
+    # FFT along the fast-time axis → range spectrum per sweep, in
+    # complex64: the amplitude/phase statistics downstream sit well within
+    # its range, and it halves the per-CPI memory of `range_spectrum`.
+    # core/fft.py runs it in libfftw3f single precision (numpy as the
+    # fallback); tests/test_fft_detect.py checks the two agree.
+    range_spectrum = _fft.fft(dechirped, axis=1).astype(np.complex64, copy=False)
 
     # ─── Per-sweep MAD rejection (v0.6.1) ────────────────────────────
     # Live verification on bee1-rx888 found that ~10-80% of CPIs have
@@ -287,7 +289,7 @@ def dechirp(
     # FFT along the slow-time axis → Doppler resolution per range bin.
     # Computed AFTER the sweep rejection so dropped sweeps don't
     # contribute to range_doppler (which range_profile sums across).
-    range_doppler = np.fft.fftshift(np.fft.fft(range_spectrum, axis=0), axes=0)
+    range_doppler = np.fft.fftshift(_fft.fft(range_spectrum, axis=0), axes=0)
 
     # Convert FFT bin → group range.  rx · conj(replica) leaves a tone at
     # beat_freq = -κ · τ, so τ = -beat_freq / κ.  A down-chirp (κ < 0) puts

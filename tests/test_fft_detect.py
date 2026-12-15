@@ -124,3 +124,48 @@ def test_speed_report(synth, capsys):
         print(f"\n[speed] detect_group 30 s @128 kS/s CPU-s: numpy {out['numpy']:.2f}, "
               f"fftw {out['fftw']:.2f} ({out['numpy'] / max(out['fftw'], 1e-9):.1f}x)")
 
+
+# --- physics/dechirp.py: the stopgap's range FFTs ---------------------------
+
+def _cpi(fs=64_000, seconds=20, seed=4):
+    from chirp_recorder.physics.dechirp import make_replica
+    rng = np.random.default_rng(seed)
+    n = fs                                          # 1 sweep per second
+    rep = make_replica(n, fs, -25_733.913)
+    m = seconds
+    x = np.zeros(m * n, complex)
+    for tau, amp, f in ((0.0041, 1.0, 0.2), (0.0429, 0.3, -0.1)):
+        sh = np.roll(np.tile(rep, m), int(round(tau * fs)))
+        x += amp * sh * np.exp(2j * np.pi * f * np.arange(m * n) / fs)
+    x += 2 * (rng.standard_normal(x.size) + 1j * rng.standard_normal(x.size))
+    return x.astype(np.complex64), fs
+
+
+@pytest.mark.parametrize("name", ["numpy", pytest.param("fftw", marks=needs_fftw)])
+def test_dechirp_routes_through_fft_module(name):
+    from chirp_recorder.physics.dechirp import dechirp
+    x, fs = _cpi(seconds=4)
+    F.counts().clear()
+    with F.using(name):
+        dechirp(x, sample_rate_hz=fs, sweep_rate_hz_per_s=-25_733.913, sweep_repetition_hz=1.0)
+    assert F.counts()[("fft", (4, fs), 1)] == 1 and F.counts()[("fft", (4, fs), 0)] == 1
+
+
+@needs_fftw
+def test_dechirp_fftw_matches_numpy():
+    from chirp_recorder.physics.dechirp import dechirp, range_profile
+    x, fs = _cpi()
+    kw = dict(sample_rate_hz=fs, sweep_rate_hz_per_s=-25_733.913, sweep_repetition_hz=1.0)
+    with F.using("numpy"):
+        a = dechirp(x, **kw)
+    with F.using("fftw"):
+        b = dechirp(x, **kw)
+    assert b.range_spectrum.dtype == a.range_spectrum.dtype == np.complex64
+    assert b.range_doppler.shape == a.range_doppler.shape
+    assert b.n_sweeps_rejected == a.n_sweeps_rejected
+    scale = np.abs(a.range_doppler).max()
+    assert np.abs(b.range_doppler - a.range_doppler).max() < 1e-5 * scale
+    pa, pb = range_profile(a), range_profile(b)
+    assert np.argmax(pa) == np.argmax(pb)
+    top = np.argsort(pa)[-50:]
+    assert np.max(np.abs(10 * np.log10(pb[top] / pa[top]))) < 1e-3
