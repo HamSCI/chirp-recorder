@@ -7,6 +7,14 @@ delay sigma, Doppler, carrier phase and scintillation per kept arrival.
 
 The shared pieces (matched filter, CLEAN, gate fit, screens, scintillation)
 come from hamsci-dsp.  Pure function: no clock reads, no I/O.
+
+Speed: the large FFTs run through core/fft.py (libfftw3f, single precision;
+tests/test_fft_detect.py shows the outputs unchanged).  The forward FFT of
+the sweeps runs once per interval, and the plain matched-filter output R
+once.  The profile, the null rates, the half-band screen, the slow-time
+series and the Doppler-free refine (tau0) all read X or R.  The helpers that
+read X restate hamsci-dsp's matched_profile, null_levels and half_band_db on
+a spectrum; test_spectrum_helpers_match_hamsci_dsp pins them to it.
 """
 from __future__ import annotations
 
@@ -16,11 +24,12 @@ from typing import Optional
 
 import numpy as np
 from hamsci_dsp.chirp.clean import clean, matched_profile
-from hamsci_dsp.chirp.screen import half_band_db, null_levels
+from hamsci_dsp.chirp.screen import split_null_rates
 from hamsci_dsp.chirp.clean import tag_ladder
 from hamsci_dsp.chirp.waveform import GateFit, fit_gate, gated, replica, samples_per_period
 from hamsci_dsp.propagation.scintillation import HF_OBLIQUE, compute_scintillation
 
+from chirp_recorder.core import fft as _fft
 from chirp_recorder.core.channels import Group
 
 MARGIN_DB = 3.0
@@ -94,19 +103,71 @@ class GroupResult:
     overlap_flagged: int = 0     # kept arrivals whose delay sigma understates the error
 
 
-def _slow_time(sweeps: np.ndarray, wf, fs: float, tau_s: float) -> np.ndarray:
-    """Complex matched-filter value per sweep at the arrival's lag.
+def _mix(samples, shift_hz: float, fs: float) -> np.ndarray:
+    """Move the group's centre to zero, n counted from the first sample.
+
+    Stays complex128: the phase 2*pi*f*n/fs reaches ~1e6 rad on an interval,
+    and float32 would hold it to ~0.1 rad (test_mixer_stays_double_precision).
+    """
+    x = np.asarray(samples).astype(np.complex128)
+    return x * np.exp(-2j * np.pi * shift_hz * np.arange(x.size) / fs)
+
+
+@lru_cache(maxsize=64)
+def _rfc(wf, fs, half=None):
+    """conj(FFT) of the plain replica, or of its first (0) or second (1) half
+    (hamsci-dsp's screen._half_profile).  complex128, read-only."""
+    c = replica(wf, fs)
+    if half is not None:
+        t = np.arange(c.size) / fs
+        c = c * ((t < wf.period_s / 2) if half == 0 else (t >= wf.period_s / 2))
+    out = np.conj(np.fft.fft(c))
+    out.setflags(write=False)
+    return out
+
+
+def _mf_output(X, wf, fs, half=None) -> np.ndarray:
+    """Complex matched-filter output per sweep from the sweeps' spectrum X."""
+    return _fft.ifft(X * _rfc(wf, fs, half).astype(X.dtype, copy=False)[None, :], axis=1)
+
+
+def _power(R) -> np.ndarray:
+    """Mean power over the sweeps, per lag, in float64."""
+    return np.mean(np.abs(R) ** 2, axis=0, dtype=np.float64)
+
+
+def _null_levels(X, wf, fs) -> list:
+    """hamsci-dsp's null_levels, read from the sweeps' spectrum X."""
+    out = []
+    for k in split_null_rates(wf)[0]:
+        p = _power(_mf_output(X, replace(wf, rate_hz_per_s=k), fs))
+        out.append(float(10 * np.log10(p.max() / np.median(p))))
+    return out
+
+
+def _half_band_db(X, wf, fs, tau_s) -> float:
+    """hamsci-dsp's half_band_db, read from the sweeps' spectrum X."""
+    i = int(round(tau_s * fs))
+    levels = []
+    for half in (0, 1):
+        p = _power(_mf_output(X, wf, fs, half))
+        near = p[np.arange(i - 2, i + 3) % p.size]
+        levels.append(10 * np.log10(near.max() / np.median(p)))
+    return float(abs(levels[0] - levels[1]))
+
+
+def _slow_time(R: np.ndarray, fs: float, tau_s: float) -> np.ndarray:
+    """Complex matched-filter value per sweep at the arrival's lag, from the
+    plain matched-filter output ``R`` (M x N).
 
     The lag is the strongest bin of the mean profile within two samples of
     ``tau_s``, so a fractional-sample delay still reads its peak.
     """
-    n = sweeps.shape[1]
-    rfc = np.conj(np.fft.fft(replica(wf, fs)))
-    R = np.fft.ifft(np.fft.fft(sweeps, axis=1) * rfc[None, :], axis=1)
+    n = R.shape[1]
     i = int(round(tau_s * fs))
     near = (np.arange(i - 2, i + 3)) % n
     best = near[int(np.argmax(np.mean(np.abs(R[:, near]) ** 2, axis=0)))]
-    return R[:, best]
+    return R[:, best].astype(np.complex128)   # the Doppler fit and scintillation run in double
 
 
 def _doppler(v: np.ndarray, period_s: float):
@@ -146,7 +207,7 @@ def _derotated_profile(sweeps, wf, fs, dop_hz):
         blk = sweeps[a:a + step]
         idx = np.arange(a * n, (a + blk.shape[0]) * n)
         rot = np.exp(-2j * np.pi * dop_hz * idx / fs).reshape(blk.shape)
-        acc += matched_profile(blk * rot, wf, fs) * blk.shape[0]
+        acc += _power(_mf_output(_fft.fft(blk * rot, axis=1), wf, fs)) * blk.shape[0]
     return acc / m
 
 
@@ -157,28 +218,32 @@ def _template(wf, fs, tau_s):
     return g, float(matched_profile(g[None, :], wf, fs).max())
 
 
-def _fine_power(sweeps, wf, fs, cols, dop_hz):
+def _fine_power(sweeps, wf, fs, cols, dop_hz, R=None):
     """Mean power over the sweeps of the complex matched-filter output on
-    ``cols``, zero-padded REFINE_UPSAMPLE times (band-limited interpolation)."""
+    ``cols``, zero-padded REFINE_UPSAMPLE times (band-limited interpolation).
+    With no Doppler to remove, ``R`` (the interval's plain matched-filter
+    output) serves the window instead of a fresh pass over the sweeps."""
     m, n = sweeps.shape
     W, up = cols.size, REFINE_UPSAMPLE
-    rfc = np.conj(np.fft.fft(replica(wf, fs)))
-    win = np.empty((m, W), complex)
-    step = max(1, _CHUNK_SAMPLES // n)
-    for a in range(0, m, step):
-        blk = sweeps[a:a + step]
-        if dop_hz:
-            idx = np.arange(a * n, (a + blk.shape[0]) * n)
-            blk = blk * np.exp(-2j * np.pi * dop_hz * idx / fs).reshape(blk.shape)
-        win[a:a + step] = np.fft.ifft(np.fft.fft(blk, axis=1) * rfc[None, :], axis=1)[:, cols]
-    F = np.fft.fft(win, axis=1)
-    Fp = np.zeros((m, W * up), complex)
+    if R is not None and not dop_hz:
+        win = R[:, cols]
+    else:
+        win = np.empty((m, W), complex)
+        step = max(1, _CHUNK_SAMPLES // n)
+        for a in range(0, m, step):
+            blk = sweeps[a:a + step]
+            if dop_hz:
+                idx = np.arange(a * n, (a + blk.shape[0]) * n)
+                blk = blk * np.exp(-2j * np.pi * dop_hz * idx / fs).reshape(blk.shape)
+            win[a:a + step] = _mf_output(_fft.fft(blk, axis=1), wf, fs)[:, cols]
+    F = _fft.fft(win, axis=1)
+    Fp = np.zeros((m, W * up), F.dtype)
     Fp[:, :W // 2] = F[:, :W // 2]
     Fp[:, -W // 2:] = F[:, W // 2:]
-    return np.mean(np.abs(np.fft.ifft(Fp, axis=1)) ** 2, axis=0)
+    return _power(_fft.ifft(Fp, axis=1))
 
 
-def _refined_tau(sweeps, wf, fs, tau_s, dop_hz, others=()):
+def _refined_tau(sweeps, wf, fs, tau_s, dop_hz, others=(), R=None):
     """Delay at the peak near ``tau_s`` of the complex matched-filter output.
 
     CLEAN refines its peak with a 3-point parabola in log power, which biases
@@ -201,7 +266,7 @@ def _refined_tau(sweeps, wf, fs, tau_s, dop_hz, others=()):
     W, up = REFINE_WINDOW, REFINE_UPSAMPLE
     i0 = int(round(tau_s * fs))
     cols = (np.arange(i0 - W // 2, i0 + W // 2)) % n
-    p = _fine_power(sweeps, wf, fs, cols, dop_hz)
+    p = _fine_power(sweeps, wf, fs, cols, dop_hz, R=R)
     for tau_o, amp in others:
         g, peak = _template(wf, fs, float(tau_o))
         if amp > 0 and peak > 0:
@@ -375,19 +440,18 @@ def detect_group(samples: np.ndarray, *, fs: int, channel_centre_hz: float,
     m = len(samples) // n
     if m == 0:
         return GroupResult(group, 0, float("nan"), float("nan"), None, [], {})
-    x = np.asarray(samples)[: m * n].astype(np.complex128)
-    shift = wf.centre_hz - channel_centre_hz
-    x = x * np.exp(-2j * np.pi * shift * np.arange(m * n) / fs)   # n from the first sample
-    sweeps = x.reshape(m, n)
+    sweeps = _mix(np.asarray(samples)[: m * n], wf.centre_hz - channel_centre_hz, fs).reshape(m, n)
 
-    profile = matched_profile(sweeps, wf, fs)
+    X = _fft.fft(sweeps, axis=1)       # once per interval: every pass without Doppler reads it
+    R = _mf_output(X, wf, fs)          # the plain matched-filter output
+    profile = _power(R)
     gate = None
     if wf.gate_period_s is None:
         gate = fit_gate(profile, wf, fs)
         if gate is not None:
             wf = replace(wf, gate_period_s=gate.period_s)
 
-    nulls = null_levels(sweeps, wf, fs)
+    nulls = _null_levels(X, wf, fs)
     null_max = float(max(nulls))
     null_med = float(np.median(nulls))
 
@@ -404,7 +468,7 @@ def detect_group(samples: np.ndarray, *, fs: int, channel_centre_hz: float,
         if c.tag != "A":
             rejected["rung"] = rejected.get("rung", 0) + 1
             continue
-        hb = half_band_db(sweeps, wf, fs, c.tau_s)
+        hb = _half_band_db(X, wf, fs, c.tau_s)
         if hb > HALF_BAND_MAX_DB:
             rejected["image"] = rejected.get("image", 0) + 1
             continue
@@ -415,7 +479,7 @@ def detect_group(samples: np.ndarray, *, fs: int, channel_centre_hz: float,
         snr = 10 ** (c.level_db / 10)
         sigma_stat = 1e9 * np.sqrt(3) / (np.pi * B * np.sqrt(2 * snr * m))
         sigma = float(sigma_stat)   # the refine's own bias measures < 4 ns: no term
-        v = _slow_time(sweeps, wf, fs, c.tau_s)
+        v = _slow_time(R, fs, c.tau_s)
         rate, dop_raw, cph, coh, dop_sigma = _doppler(v, wf.period_s)
         low = dop_raw is not None and coh < DOPPLER_MIN_COHERENCE
         dop = None if low else dop_raw
@@ -429,7 +493,7 @@ def detect_group(samples: np.ndarray, *, fs: int, channel_centre_hz: float,
         # tau0: CLEAN's arrival, refined with the other components removed and
         # no Doppler taken out.  Every row's delay comes from this estimator
         # or from the same refine with the Doppler removed.
-        tau0_s = _refined_tau(sweeps, wf, fs, c.tau_s, 0.0, others=_others(comps, amps, c))
+        tau0_s = _refined_tau(sweeps, wf, fs, c.tau_s, 0.0, others=_others(comps, amps, c), R=R)
         tau0_ns = int(round(tau0_s * 1e9))
         coupling_ns = abs((dop_raw or 0.0) / wf.rate_hz_per_s) * 1e9
         if dop is not None and not ambiguous:
