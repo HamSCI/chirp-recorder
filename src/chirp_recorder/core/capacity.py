@@ -235,7 +235,11 @@ class Admission:
 
 
 def admit(plans: list[ChannelPlan], head: Headroom, costs: dict, version: str, *,
-          limits: dict = LIMITS, measure: bool = False) -> Admission:
+          limits: dict = LIMITS, measure: bool = False,
+          running: tuple = ()) -> Admission:
+    """``running``: channels this unit already records.  load1 and
+    MemAvailable already hold their work, so their cost rows count only
+    against the unit's memory.max (which they share with the new ones)."""
     if measure:
         return Admission(list(plans), [], True)
     if head.cpu_psi_some_avg60 > limits["cpu_psi_max"]:
@@ -252,6 +256,10 @@ def admit(plans: list[ChannelPlan], head: Headroom, costs: dict, version: str, *
     estimated = False
     cores = 0.0
     mem = 0
+    unit_mem = 0
+    for plan in running:
+        cost = cost_for(version, plan.sample_rate_hz, costs)
+        unit_mem += cost.mem_bytes if cost else 0
     for plan in plans:
         cost = cost_for(version, plan.sample_rate_hz, costs)
         if cost is None:
@@ -277,7 +285,7 @@ def admit(plans: list[ChannelPlan], head: Headroom, costs: dict, version: str, *
             refused.append((plan, "memory headroom: free memory would fall below "
                                   f"{limits['mem_floor_fraction']:.0%} of total"))
         elif (head.unit_memory_max is not None
-              and m > limits["unit_mem_fraction"] * head.unit_memory_max):
+              and unit_mem + m > limits["unit_mem_fraction"] * head.unit_memory_max):
             refused.append((plan, "unit memory cap: channels would exceed "
                                   f"{limits['unit_mem_fraction']:.0%} of memory.max"))
         else:

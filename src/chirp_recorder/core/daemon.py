@@ -344,9 +344,9 @@ class Daemon:
                 self._costs = {}
         return self._costs
 
-    def _admit(self, plans: list[ChannelPlan]):
+    def _admit(self, plans: list[ChannelPlan], running=()):
         return admit(plans, self.headroom_reader(), self._costs_now(), __version__,
-                     measure=self.measure)
+                     measure=self.measure, running=tuple(running))
 
     @staticmethod
     def _describe(plan: ChannelPlan) -> str:
@@ -402,9 +402,12 @@ class Daemon:
         if not self._refused:
             return
         running = {w.plan.name for w in self._workers}
-        # Ask for everything in config order, so a running channel's cost counts.
-        adm = self._admit([p for p in self.cfg.channels
-                           if p.name in running or p.name in self._refused])
+        # Ask for the refused channels only: load1 and MemAvailable already
+        # hold the running ones' work, so counting their cost rows again
+        # refused a waiting channel for ever.  Their memory still counts
+        # against the unit's memory.max.
+        adm = self._admit([p for p in self.cfg.channels if p.name in self._refused],
+                          running=[w.plan for w in self._workers])
         for plan in adm.admitted:
             if plan.name in self._refused:
                 log.info("channel %s admitted on re-check", plan.name)

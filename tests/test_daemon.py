@@ -552,3 +552,30 @@ def test_held_intervals_are_flushed_with_a_final_decision():
     w._offer(_iv(1, "c"))
     w._flush()
     assert handled == [(0, "radiod"), (64, "radiod")] and tie.finals == [0, 64]
+
+
+def test_readmit_does_not_count_a_running_channel_twice(two_channel_cfg, fake_sources, made):
+    """load1 already holds the running channel's work; adding its cost row on
+    top refused the waiting channel for ever (review of 3fc6ab6, #9)."""
+    # both channels cost 0.5 cores (64 kS/s); 4 CPUs less 1 spare = 3
+    head = {"h": Headroom(4, 2.1, 0.0, 0.0, 16 * GiB, 12 * GiB, None)}
+    d = build(made, fake_sources, two_channel_cfg, headroom_reader=lambda: head["h"],
+              source_factory=fake_sources.ok)
+    d.start_workers()                  # 2.1 + 0.5 fits; + 0.5 more does not
+    assert [w.plan.name for w in d.workers] == ["c4463"]
+    # the box calms; load1 2.4 includes c4463's own work
+    head["h"] = Headroom(4, 2.4, 0.0, 0.0, 16 * GiB, 12 * GiB, None)
+    d.readmit()                        # 2.4 + 0.5 fits; 2.4 + 0.5 + 0.5 did not
+    assert {w.plan.name for w in d.workers} == {"c4463", "c13475"}
+
+
+def test_readmit_still_counts_running_memory_against_the_unit_cap(
+        two_channel_cfg, fake_sources, made):
+    cap = int(256 * 2 * 0.9) << 20              # 80 % of it holds one channel
+    head = {"h": Headroom(8, 0.5, 0.0, 0.0, 16 * GiB, 12 * GiB, cap)}
+    d = build(made, fake_sources, two_channel_cfg, headroom_reader=lambda: head["h"],
+              source_factory=fake_sources.ok)
+    d.start_workers()
+    assert [w.plan.name for w in d.workers] == ["c4463"]
+    d.readmit()
+    assert [w.plan.name for w in d.workers] == ["c4463"]

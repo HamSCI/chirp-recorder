@@ -49,6 +49,22 @@ of `/etc/chirp-recorder/<KEY>.toml`, then start `chirp-scout@<KEY>.service`.
 The config template lists every `[scout]` key with its default. The log is
 `/var/log/chirp-recorder/scout-<KEY>.log`.
 
+## Capacity admission
+
+Before it opens a channel, the daemon checks that the machine has room
+(`core/capacity.py`).  CPU pressure comes from the services under
+`system.slice`: the worst `some avg60` among them.  A unit set to
+`CPUWeight=idle` (grape-daily) waits by design, so the check skips any
+cgroup whose `cpu.idle` reads 1.  systemd writes `cpu.idle` only from
+version 252 on.  Debian 12 ships 252 and Debian 13 ships 257, so both
+work.  Ubuntu 22.04 ships 249: there an idle-weight unit's waiting
+still counts, and a refusal names it.  With no cgroup tree the check
+falls back to `/proc/pressure/cpu`.
+
+A daemon that admits no channel stays up.  It reports "waiting" to
+systemd and checks again 60 s later, then at doubling steps up to
+15 min, and at once on SIGHUP.
+
 ## Develop
 
 ```
