@@ -223,3 +223,21 @@ description  = "CODAR chirp IQ channels (one per [[channel]])"
 per_instance = true
 parser_file  = "src/chirp_recorder/sigmond_tui.py"
 parser_attr  = "parse_receiver_channels"
+
+# ---------------------------------------------------------------------------
+# Identity keys (CLIENT-CONTRACT §14.7).  `smd config reconcile` keeps these
+# keys in step with the station identity (site-profile.toml and
+# coordination.toml) after a move or a wizard re-run.  Keep this block the
+# same as sigmond's FALLBACK table in lib/sigmond/client_identity.py.
+# ---------------------------------------------------------------------------
+
+[[contract.identity]]
+file    = "/etc/chirp-recorder/{instance}.toml"
+scope   = "instance"
+restart = ["chirp-recorder@{instance}.service", "chirp-scout@{instance}.service"]
+[contract.identity.keys]
+"station.callsign"     = "call"
+"station.grid_square"  = "grid"
+"station.receiver_lat" = "lat"
+"station.receiver_lon" = "lon"
+"channel[*].status"    = "radiod_status"
