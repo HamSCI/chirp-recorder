@@ -11,6 +11,10 @@ Type=simple
 User=chirprec
 Group=chirprec
 
+# numpy's OpenBLAS pool threads spin after small lstsq/polyfit calls (~45 % of CPU on B4);
+# one thread each.  Set before the env file so an instance can override it.
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
 EnvironmentFile=-/etc/sigmond/coordination.env
 EnvironmentFile=-/etc/chirp-recorder/env/%i.env
 

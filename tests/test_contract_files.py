@@ -81,3 +81,20 @@ def test_template_scout_table_parses(tmp_path):
     from tests.test_scout_settings import cfg_for
     s = scout_settings(cfg_for(tmp_path, "\n" + body + "\n"))
     assert s == ScoutSettings(state_dir=pathlib.Path("/var/lib/chirp-recorder/CALL-ID/scout"))
+
+
+def test_units_cap_blas_threads():
+    """OpenBLAS's pool threads spin after numpy's small lstsq/polyfit calls:
+    on B4 they were ~45 % of the recorder's CPU (2.06 -> 1.09 cores with the
+    cap).  Both units set the cap before the per-instance env file, so an
+    operator can still override it there."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1] / "systemd"
+    for name in ("chirp-recorder@.service", "chirp-scout@.service"):
+        lines = (root / name).read_text().splitlines()
+        for var in ("OPENBLAS_NUM_THREADS=1", "OMP_NUM_THREADS=1"):
+            assert f"Environment={var}" in lines, (name, var)
+        cap = lines.index("Environment=OPENBLAS_NUM_THREADS=1")
+        env_file = next(i for i, l in enumerate(lines)
+                        if l.startswith("EnvironmentFile=-/etc/chirp-recorder/env/"))
+        assert cap < env_file, name
