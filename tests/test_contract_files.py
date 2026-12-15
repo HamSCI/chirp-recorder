@@ -98,3 +98,13 @@ def test_units_cap_blas_threads():
         env_file = next(i for i, l in enumerate(lines)
                         if l.startswith("EnvironmentFile=-/etc/chirp-recorder/env/"))
         assert cap < env_file, name
+
+
+def test_fftw_runtime_declared_and_installed():
+    """core/fft.py loads libfftw3f.so.3 (Debian libfftw3-single3).  radiod
+    hosts have it through libfftw3-dev; a client-only host gets it from
+    install.sh.  Without it the detector still runs, on numpy, about 3x slower."""
+    d = tomllib.loads((ROOT / "deploy.toml").read_text())
+    assert "libfftw3-single3" in {x["name"] for x in d["deps"]["apt"]}
+    sh = (ROOT / "scripts/install.sh").read_text()
+    assert "libfftw3f.so.3" in sh and "apt-get install" in sh and "libfftw3-single3" in sh

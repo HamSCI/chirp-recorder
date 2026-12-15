@@ -195,6 +195,19 @@ if ! sudo -u "$SERVICE_USER" "$VENV_DIR/bin/python3" -c 'import chirp_recorder' 
 fi
 ui_info "Post-install verify OK"
 
+# The detector's FFTs run in libfftw3f (core/fft.py).  A host that builds
+# radiod has it through libfftw3-dev; a client-only host may not.  Without
+# it chirp-recorder still runs, on numpy, about 3x slower: warn, never fail.
+if ! ldconfig -p 2>/dev/null | grep -q 'libfftw3f\.so\.3'; then
+    if command -v apt-get >/dev/null 2>&1; then
+        ui_info "Installing libfftw3-single3 (libfftw3f.so.3) for the detector's FFTs"
+        apt-get install -y -q libfftw3-single3 >/dev/null \
+            || ui_warn "apt-get install libfftw3-single3 failed: the detector runs on numpy, slower"
+    else
+        ui_warn "libfftw3f.so.3 not found and no apt-get: the detector runs on numpy, slower"
+    fi
+fi
+
 # --- Phase 3: config ---
 # Per-instance config only: /etc/chirp-recorder/<reporter-key>.toml.  There is
 # no shared config, and nothing renders one.

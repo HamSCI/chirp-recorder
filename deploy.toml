@@ -87,6 +87,13 @@ name    = "hamsci-dsp"
 version = ">=0.11.0"
 venv    = "/opt/git/sigmond/chirp-recorder/venv"
 
+# libfftw3f.so.3 for core/fft.py (the detector's FFTs).  Hosts that build
+# radiod have it through libfftw3-dev; install.sh puts it on a client-only
+# host.  Without it the detector falls back to numpy, about 3x slower.
+[[deps.apt]]
+name = "libfftw3-single3"
+note = "libfftw3f.so.3: single-precision FFTW for the detector; absent -> numpy fallback, slower"
+
 # ---------------------------------------------------------------------------
 # sigmondb rows -> wd30 (tasks/chirp-registry/2026-11-12-chirp-sigmondb-design.md).
 # The same tables and tar tags codar-sounder writes: sigmondb's ingest never asks
