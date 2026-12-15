@@ -410,10 +410,12 @@ def test_changed_ssrc_on_re_ensure_stops_the_source(fake_radiod, caplog):
     assert "returned ssrc" in caplog.text
 
 
-def _reseq_run(sizes, lost, zero_pkts):
+def _reseq_run(sizes, lost, zero_pkts, drop_sources=()):
     """ka9q-python's real resequencer (180-sample fragments), batched ten
     chunks at a time as RadiodStream does, into the adapter.  Returns the
-    adapter's calls plus the shipped pieces that hold exact zeros."""
+    adapter's calls plus the shipped pieces that hold exact zeros.
+    ``drop_sources`` names gap sources whose reports are withheld, as an
+    older ka9q-python withheld radiod's block-drop report."""
     from ka9q.resequencer import PacketResequencer, RTPPacket
 
     class FS:
@@ -438,7 +440,8 @@ def _reseq_run(sizes, lost, zero_pkts):
             if not sb:
                 start = rs.last_chunk_rtp_start
             sb.append(out)
-            gb.extend(gaps)
+            gb.extend(g for g in gaps
+                      if getattr(g.source, "value", g.source) not in drop_sources)
             cnt += 1
             if cnt >= 10:
                 s = np.concatenate(sb)
@@ -463,8 +466,10 @@ def test_short_tail_fragment_lost_alone_is_never_shipped_clean():
 def test_short_reported_gap_beside_an_unreported_long_run_condemns_the_batch(caplog):
     caplog.set_level(logging.ERROR)
     # fragment 15 (20 samples) lost; a radiod zero-block fragment 17 arrives while
-    # the resequencer waits, and ka9q-python drops that report
-    calls = _reseq_run(_SIZES, {15}, {17})
+    # the resequencer waits, and that report goes missing (ka9q-python dropped
+    # it until it learned to report radiod_block_drop; withheld here so the
+    # condemn path stays covered)
+    calls = _reseq_run(_SIZES, {15}, {17}, drop_sources={"radiod_block_drop"})
     assert not [c for c in calls if c[0] == "pkt" and c[3]], calls
     assert "do not match one to one" in caplog.text
 
@@ -622,3 +627,13 @@ def test_pair_never_comes_from_before_a_skip(fake_radiod):
     src._run_polls[0] = collections.deque([*new, poll(318_400, False)])  # before the skip
     pair = src._pair_for(0, 320_000, seg)
     assert pair.rtp_timesnap == 313_600
+
+
+def test_a_reported_radiod_block_drop_beside_a_short_gap_is_two_losses(caplog):
+    """Today's ka9q-python reports the radiod block drop, so both reports
+    match their own zero runs: nothing condemned, nothing shipped as signal."""
+    caplog.set_level(logging.ERROR)
+    calls = _reseq_run(_SIZES, {15}, {17})
+    assert not [c for c in calls if c[0] == "pkt" and c[3]], calls
+    assert sorted(c[2] for c in calls if c[0] == "lost") == [20, 180]
+    assert "do not match one to one" not in caplog.text
