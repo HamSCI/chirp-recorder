@@ -38,6 +38,12 @@ class ConfigError(Exception):
     """A config that cannot run.  The message lists every problem."""
 
 
+#: Upper bound on [processing] workers.  Each running group holds its own
+#: copies of the interval (~4x its size in temporaries), so memory, not CPUs,
+#: sets the useful limit.
+MAX_WORKERS = 8
+
+
 @dataclass
 class InstanceConfig:
     key: str
@@ -55,6 +61,7 @@ class InstanceConfig:
     reach_km: tuple = DEFAULT_REACH_KM
     reach_source: str = "default"    # "config" when [picker] reach_km was set
     physics: dict = field(default_factory=dict)   # the [physics] table, defaults filled in
+    workers: int = 1        # [processing] workers: detector threads per instance (1 = serial)
 
 
 def grid_centre(grid: str) -> tuple[float, float]:
@@ -222,6 +229,10 @@ def load_instance(key: str, etc: Path = DEFAULT_ETC,
         errs.append(f"[processing] interval_s = {interval_s!r} must be a positive number")
         interval_s = 30
     physics = _physics_table(raw, float(interval_s), errs)
+    workers = (raw.get("processing") or {}).get("workers", 1)
+    if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= MAX_WORKERS:
+        errs.append(f"[processing] workers = {workers!r} must be a whole number 1..{MAX_WORKERS}")
+        workers = 1
     pk = raw.get("picker") or {}
     phase = pk.get("phase", "establish")
     max_channels = pk.get("max_channels", 2)
@@ -330,4 +341,4 @@ def load_instance(key: str, etc: Path = DEFAULT_ETC,
         output_dir=out_dir, interval_s=float(interval_s), channels=channels,
         picker_phase=phase, max_channels=max_channels, raw=raw,
         position_source=source, reach_km=reach_table, reach_source=reach_source,
-        physics=physics)
+        physics=physics, workers=workers)
