@@ -1,6 +1,11 @@
 """Capacity before adding: admit only the channels this machine has room for.
 
-read_headroom reads what the machine has free.  admit walks the plans in the
+read_headroom reads what the machine has free.  CPU pressure comes from the
+units that compete with radiod and the clients: the worst `some avg60` among
+the services under system.slice, skipping any cgroup set to CPUWeight=idle
+(cpu.idle = 1).  Idle-weight work such as grape-daily waits by design, and
+its waiting once filled the system-wide figure (AC0G-B4, 2026-12-15: 59 %
+system-wide, radiod 6.5 %) and refused every start.  admit walks the plans in the
 picker's order and keeps each one while the measured costs of the code version
 fit inside LIMITS.  costs.toml holds the measured rows.
 """
@@ -37,6 +42,9 @@ class Headroom:
     mem_total: int
     mem_available: int
     unit_memory_max: Optional[int]
+    # The unit whose pressure cpu_psi_some_avg60 holds; None means the
+    # system-wide figure (no cgroup tree to read).
+    cpu_psi_source: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -96,15 +104,70 @@ def _online_cpus() -> int:
         return os.cpu_count() or 1
 
 
-def read_headroom(proc: Path = Path("/proc"), cgroup: Optional[Path] = None) -> Headroom:
+def _is_idle(cg: Path) -> bool:
+    try:
+        return (cg / "cpu.idle").read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def _psi_file_avg60(path: Path) -> Optional[float]:
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    m = re.search(r"^some .*?avg60=([0-9.]+)", text, re.M)
+    return float(m.group(1)) if m else None
+
+
+def competing_cpu_pressure(cgroup_root: Path) -> Optional[tuple[float, str]]:
+    """The worst cpu `some avg60` among the non-idle services under
+    system.slice, and that service's name.  A slice set to idle drops with
+    everything inside it; another slice is walked into.  None when there is
+    no such tree or no service in it reports pressure."""
+    top = cgroup_root / "system.slice"
+    if not top.is_dir():
+        return None
+    best: Optional[tuple[float, str]] = None
+    stack = [top]
+    while stack:
+        here = stack.pop()
+        try:
+            kids = sorted(p for p in here.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        for kid in kids:
+            if _is_idle(kid):
+                continue
+            if kid.name.endswith(".slice"):
+                stack.append(kid)
+                continue
+            v = _psi_file_avg60(kid / "cpu.pressure")
+            if v is not None and (best is None or v > best[0]):
+                best = (v, kid.name)
+    return best
+
+
+def read_headroom(proc: Path = Path("/proc"), cgroup: Optional[Path] = None,
+                  cgroup_root: Optional[Path] = None) -> Headroom:
+    """cgroup_root defaults to /sys/fs/cgroup only when proc is the real
+    /proc; a fake proc reads the system-wide cpu figure unless given a root."""
     if cgroup is None:
         cgroup = _own_cgroup()
+    if cgroup_root is None and proc == Path("/proc"):
+        cgroup_root = Path("/sys/fs/cgroup")
     meminfo = (proc / "meminfo").read_text()
     load1 = float((proc / "loadavg").read_text().split()[0])
+    unit = competing_cpu_pressure(cgroup_root) if cgroup_root is not None else None
+    if unit is None:
+        cpu_psi, cpu_src = _psi_avg60(proc / "pressure" / "cpu"), None
+    else:
+        cpu_psi, cpu_src = unit
     return Headroom(
         online_cpus=_online_cpus(),
         load1=load1,
-        cpu_psi_some_avg60=_psi_avg60(proc / "pressure" / "cpu"),
+        cpu_psi_some_avg60=cpu_psi,
+        cpu_psi_source=cpu_src,
         mem_psi_some_avg60=_psi_avg60(proc / "pressure" / "memory"),
         mem_total=_meminfo_bytes(meminfo, "MemTotal"),
         mem_available=_meminfo_bytes(meminfo, "MemAvailable"),
@@ -177,6 +240,8 @@ def admit(plans: list[ChannelPlan], head: Headroom, costs: dict, version: str, *
         return Admission(list(plans), [], True)
     if head.cpu_psi_some_avg60 > limits["cpu_psi_max"]:
         why = f"cpu pressure {head.cpu_psi_some_avg60:.1f} %"
+        if head.cpu_psi_source:
+            why += f" ({head.cpu_psi_source})"
         return Admission([], [(p, why) for p in plans], False)
     if head.mem_psi_some_avg60 > limits["mem_psi_max"]:
         why = f"memory pressure {head.mem_psi_some_avg60:.1f} %"

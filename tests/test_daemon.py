@@ -215,13 +215,16 @@ def test_ready_once_workers_start(two_channel_cfg, fake_sources, made):
     assert notes.count("READY=1") == 1
 
 
-def test_no_ready_with_no_worker(two_channel_cfg, fake_sources, made):
+def test_no_worker_still_reports_ready_and_says_it_waits(two_channel_cfg, fake_sources, made):
+    """B4 2026-12-15: a refused start exited 1 and systemd respawned it every
+    5 s.  Refusal now keeps the process up, waiting, and says so."""
     notes = []
     hot = lambda: Headroom(8, 0.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
     d = build(made, fake_sources, two_channel_cfg, headroom_reader=hot,
               source_factory=fake_sources.ok, notify=notes.append)
     d.start_workers()
-    assert d.workers == [] and "READY=1" not in notes
+    assert d.workers == [] and notes.count("READY=1") == 1
+    assert any(n.startswith("STATUS=waiting") and "cpu pressure 50.0 %" in n for n in notes)
 
 
 def test_measuring_needs_both_switches(tmp_path, fake_sources, made, caplog):
@@ -404,12 +407,60 @@ def test_arrivals_feed_the_phase_store(two_channel_cfg, fake_sources, made, monk
     assert rec["tau_ns"] == 1234 and len(rec["phase_rad"]) == 4
 
 
-def test_zero_admitted_exits_one(two_channel_cfg, fake_sources, made, caplog):
+def test_zero_admitted_waits_instead_of_exiting(two_channel_cfg, fake_sources, made, caplog,
+                                                monkeypatch):
+    monkeypatch.setattr(dm.signal, "signal", lambda *a: None)   # run() off the main thread
     hot = lambda: Headroom(8, 0.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
     d = build(made, fake_sources, two_channel_cfg, headroom_reader=hot,
               source_factory=fake_sources.ok)
-    assert d.run() == 1
+    out = []
+    t = threading.Thread(target=lambda: out.append(d.run()), daemon=True)
+    t.start()
+    time.sleep(0.3)
+    assert t.is_alive()                      # it did not exit into a respawn loop
     assert "admitted no channel" in caplog.text
+    d._stop_evt.set()
+    t.join(timeout=10)
+    assert out == [0]
+
+
+def test_waiting_daemon_pets_the_watchdog(two_channel_cfg, fake_sources, made):
+    notes = []
+    hot = lambda: Headroom(8, 0.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
+    d = build(made, fake_sources, two_channel_cfg, headroom_reader=hot,
+              source_factory=fake_sources.ok, notify=notes.append, clock=lambda: 0.0)
+    d.start_workers()
+    d.tick(now=10.0)
+    assert "WATCHDOG=1" in notes
+
+
+def test_refused_channels_recheck_on_a_backoff(two_channel_cfg, fake_sources, made):
+    reader = {"h": Headroom(8, 0.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)}
+    calls = []
+
+    def head():
+        calls.append(1)
+        return reader["h"]
+    d = build(made, fake_sources, two_channel_cfg, headroom_reader=head,
+              source_factory=fake_sources.ok, clock=lambda: 1000.0)
+    d.start_workers()                         # first admission at t=1000
+    assert len(calls) == 1
+    d.tick(now=1000.0 + dm.READMIT_FIRST_S - 1)
+    assert len(calls) == 1                    # not yet
+    d.tick(now=1000.0 + dm.READMIT_FIRST_S)
+    assert len(calls) == 2                    # first re-check; next waits twice as long
+    d.tick(now=1000.0 + dm.READMIT_FIRST_S + 2 * dm.READMIT_FIRST_S - 1)
+    assert len(calls) == 2
+    d.tick(now=1000.0 + 3 * dm.READMIT_FIRST_S)
+    assert len(calls) == 3
+    reader["h"] = calm()                      # the box calms down
+    t = 1000.0 + 3 * dm.READMIT_FIRST_S
+    for _ in range(20):                       # the step never passes the ceiling
+        t += dm.READMIT_MAX_S
+        d.tick(now=t)
+        if d.workers:
+            break
+    assert {w.plan.name for w in d.workers} == {"c4463", "c13475"}
 
 
 def test_failure_traceback_logged_once_per_spell(two_channel_cfg, fake_sources, made, caplog):

@@ -3,8 +3,11 @@
 Admission runs first (capacity.admit).  Each admitted channel gets one worker
 thread that labels, detects and writes its intervals.  A channel that fails
 leaves the others running; its worker restarts the source 30 s later.  The
-daemon never sheds a running channel.  A refused channel waits for the next
-start or SIGHUP.
+daemon never sheds a running channel.  A refused channel waits: admission
+re-checks it READMIT_FIRST_S after the refusal, then at doubling steps up to
+READMIT_MAX_S, and at once on SIGHUP.  A daemon that admitted nothing stays
+up, says READY with a "waiting" status and pets the watchdog; it never exits
+into systemd's 5 s respawn loop (AC0G-B4, 2026-12-15).
 
 Rows go through one RowWriter, the sole owner of the sink connection
 (pre-flight C12), physics spots included.
@@ -44,6 +47,8 @@ RESTART_DELAY_S = 30.0
 APPLIED_STATE_PERIOD_S = 60.0
 TICK_S = 5.0
 STALE_FACTOR = 3.0
+READMIT_FIRST_S = 60.0
+READMIT_MAX_S = 900.0
 
 
 def sd_notify(message: str) -> None:
@@ -264,6 +269,9 @@ class Daemon:
         self._measure_asked = bool(measure)
         self._workers: list[ChannelWorker] = []
         self._refused: dict[str, str] = {}      # channel name -> reason
+        self._readmit_step = READMIT_FIRST_S
+        self._next_readmit_at: Optional[float] = None
+        self._last_status: Optional[str] = None
         self._admitted_estimated = False
         self._writer: Optional[RowWriter] = None
         self._seed = None
@@ -364,17 +372,30 @@ class Daemon:
             log.error("instance %s records %d of %d channels; refused: %s", self.cfg.key,
                       len(adm.admitted), len(self.cfg.channels),
                       ", ".join(p.name for p, _ in adm.refused))
+        if self._refused:
+            self._next_readmit_at = self.clock() + self._readmit_step
         if not self._workers:
             log.error("instance %s admitted no channel (see the refusals above); "
-                      "exiting so systemd retries admission", self.cfg.key)
+                      "waiting, re-checking admission in %.0f s", self.cfg.key,
+                      self._readmit_step)
         self._send_ready()
 
+    def _status(self) -> str:
+        if self._workers:
+            return (f"STATUS=recording {len(self._workers)} of "
+                    f"{len(self.cfg.channels)} channels")
+        why = next(iter(self._refused.values()), "no channel admitted")
+        return f"STATUS=waiting: no channel admitted ({why}); re-checking admission"
+
     def _send_ready(self) -> None:
-        if self._workers and not self._ready:
+        status = self._status()
+        if not self._ready:
             self._ready = True
-            self.notify(f"STATUS=recording {len(self._workers)} of "
-                        f"{len(self.cfg.channels)} channels")
+            self.notify(status)
             self.notify("READY=1")
+        elif status != self._last_status:
+            self.notify(status)
+        self._last_status = status
 
     def readmit(self) -> None:
         """Re-run admission for refused channels only.  Running channels stay."""
@@ -409,8 +430,20 @@ class Daemon:
                 return True
         return False
 
+    def _readmit_due(self, now: float) -> None:
+        if not self._refused or self._next_readmit_at is None or now < self._next_readmit_at:
+            return
+        self.readmit()
+        if self._refused:
+            self._readmit_step = min(2 * self._readmit_step, READMIT_MAX_S)
+            self._next_readmit_at = now + self._readmit_step
+        else:
+            self._next_readmit_at = None
+
     def tick(self, now: float) -> None:
-        if self._delivering(now):
+        self._readmit_due(now)
+        # A daemon waiting on admission is healthy: it pets the watchdog too.
+        if self._delivering(now) or (self._ready and not self._workers):
             self.notify("WATCHDOG=1")
         if self._last_state_at is None or now - self._last_state_at >= APPLIED_STATE_PERIOD_S:
             self._last_state_at = now
@@ -513,8 +546,6 @@ class Daemon:
         signal.signal(signal.SIGHUP, lambda *_: self.on_sighup())
         try:
             self.start_workers()
-            if not self._workers:
-                return 1
             while not self._stop_evt.wait(TICK_S):
                 self._service_hup()
                 self.tick(self.clock())

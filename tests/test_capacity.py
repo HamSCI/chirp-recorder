@@ -197,3 +197,66 @@ def test_version_reexported():
     import chirp_recorder
     from chirp_recorder import version
     assert version.__version__ == chirp_recorder.__version__
+
+
+# --- B4 2026-12-15: idle-weight work is not contention ----------------------
+
+def _cg(root, rel, psi, idle=None):
+    d = root / rel
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "cpu.pressure").write_text(
+        f"some avg10=0.00 avg60={psi} avg300=0.00 total=1\n"
+        "full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
+    if idle is not None:
+        (d / "cpu.idle").write_text(f"{idle}\n")
+    return d
+
+
+def _b4_cgroups(root):
+    """AC0G-B4 at 02:47Z: grape-daily (CPUWeight=idle) holds the system-wide
+    figure near 60 %; radiod's unit reads 6.5 %, each client 2 % or less."""
+    _cg(root, "system.slice", "58.00")
+    _cg(root, "system.slice/grape-daily.service", "59.70", idle=1)
+    _cg(root, "system.slice/radiod@ac0g-b4.service", "6.50", idle=0)
+    _cg(root, r"system.slice/system-wspr\x2drecorder.slice", "2.00", idle=0)
+    _cg(root, r"system.slice/system-wspr\x2drecorder.slice/wspr-recorder@AC0G-B4.service",
+        "2.00", idle=0)
+    _cg(root, "system.slice/chirp-recorder@AC0G-B4.service", "0.40", idle=0)
+
+
+def test_cpu_pressure_skips_idle_weight_units(tmp_path):
+    _fake_proc(tmp_path / "proc", cpu_psi="59.00")
+    _b4_cgroups(tmp_path / "cgroot")
+    h = read_headroom(tmp_path / "proc", tmp_path / "nowhere", cgroup_root=tmp_path / "cgroot")
+    assert h.cpu_psi_some_avg60 == 6.5
+    assert h.cpu_psi_source == "radiod@ac0g-b4.service"
+    a = admit(_plans(1), h, COSTS, "0.1.0")
+    assert len(a.admitted) == 1
+
+
+def test_cpu_pressure_reads_units_inside_nested_slices(tmp_path):
+    _fake_proc(tmp_path / "proc", cpu_psi="59.00")
+    root = tmp_path / "cgroot"
+    _b4_cgroups(root)
+    _cg(root, r"system.slice/system-wspr\x2drecorder.slice/wspr-recorder@AC0G-B4.service",
+        "31.00", idle=0)
+    h = read_headroom(tmp_path / "proc", tmp_path / "nowhere", cgroup_root=root)
+    assert (h.cpu_psi_some_avg60, h.cpu_psi_source) == (31.0, "wspr-recorder@AC0G-B4.service")
+    a = admit(_plans(1), h, COSTS, "0.1.0")
+    assert a.refused[0][1] == "cpu pressure 31.0 % (wspr-recorder@AC0G-B4.service)"
+
+
+def test_cpu_pressure_skips_an_idle_slice_and_its_children(tmp_path):
+    _fake_proc(tmp_path / "proc", cpu_psi="59.00")
+    root = tmp_path / "cgroot"
+    _b4_cgroups(root)
+    _cg(root, "system.slice/batch.slice", "80.00", idle=1)
+    _cg(root, "system.slice/batch.slice/rebuild.service", "80.00", idle=0)
+    h = read_headroom(tmp_path / "proc", tmp_path / "nowhere", cgroup_root=root)
+    assert h.cpu_psi_some_avg60 == 6.5
+
+
+def test_cpu_pressure_falls_back_to_system_wide_without_cgroups(tmp_path):
+    _fake_proc(tmp_path / "proc", cpu_psi="12.50")
+    h = read_headroom(tmp_path / "proc", tmp_path / "nowhere", cgroup_root=tmp_path / "none")
+    assert (h.cpu_psi_some_avg60, h.cpu_psi_source) == (12.5, None)
