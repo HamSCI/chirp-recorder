@@ -1,5 +1,5 @@
 """chirp-recorder command line: daemon, inventory, validate, version, status,
-stations, config init|edit, replay, compare, scout, scout-replay.
+stations, config init|edit, replay, compare, agree, scout, scout-replay.
 
 The sigmond unit runs `python -m chirp_recorder.cli daemon --instance %i`.
 Every JSON subcommand keeps stdout to the JSON alone; logs go to stderr.
@@ -278,6 +278,49 @@ def _handle_compare(args) -> int:
     return 0 if v.status == "pass" else 1
 
 
+def _handle_agree(args) -> int:
+    from chirp_recorder.config import ConfigError, load_instance
+    from chirp_recorder.core.agree import agree, health
+    from chirp_recorder.core.compare import read_jsonl_rows
+    _setup_logging(False)
+    keys = _keys(args)
+    if len(keys) != 1:
+        print("chirp-recorder: agree needs one instance: pass --instance", file=sys.stderr)
+        return 2
+    if bool(args.neighbour) != bool(args.neighbour_rows):
+        print("chirp-recorder: --neighbour and --neighbour-rows go together", file=sys.stderr)
+        return 2
+    try:
+        cfg = load_instance(keys[0], _etc(args))
+    except ConfigError as exc:
+        print(f"chirp-recorder: {exc}", file=sys.stderr)
+        return 2
+    if args.neighbour == cfg.reporter_id:
+        print(f"chirp-recorder: {args.neighbour} cannot be its own neighbour", file=sys.stderr)
+        return 2
+    window = dict(since_iso=args.since, until_iso=args.until)
+    ours = read_jsonl_rows(Path(cfg.output_dir) / "rows", reporter_id=cfg.reporter_id,
+                           captures=True, **window)
+    names = [c.name for c in cfg.channels]
+    if args.neighbour:
+        theirs = read_jsonl_rows(Path(args.neighbour_rows), reporter_id=args.neighbour,
+                                 captures=True, **window)
+        v = agree(ours, theirs, channels=names, **window)
+    else:
+        v = health(ours, channels=names, **window)
+    d = {**v.to_dict(), "neighbour": args.neighbour}
+    if args.json:
+        print(json.dumps(d, indent=2))
+    else:
+        print(f"{cfg.key}: {v.status}, "
+              + (f"against {args.neighbour} over {v.shared} shared intervals" if args.neighbour
+                 else "judged alone: nothing here shows a constant timing error"))
+        for r in v.rows:
+            print(f"  {r.name:12s} {r.value:10.4g} limit {r.limit:6.4g} "
+                  f"{'gates' if r.gating else 'reported'} {'ok' if r.passed else 'FAIL'}")
+    return 0 if v.status == "pass" else 1
+
+
 def _handle_scout(args) -> int:
     import signal
     import threading
@@ -419,6 +462,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Gate on |mean(chirp - codar)| <= 5 us over >= 20 matched clusters")
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("agree", help="Do this receiver's delays hold up?  Against a second "
+                                     "chirp-recorder at the same site, or alone")
+    p.add_argument("--instance")
+    p.add_argument("--since", required=True, help="ISO UTC, inclusive")
+    p.add_argument("--until", required=True, help="ISO UTC, exclusive")
+    p.add_argument("--neighbour", metavar="REPORTER", help="the other receiver (AC0G/S)")
+    p.add_argument("--neighbour-rows", metavar="DIR",
+                   help="its daily rows (YYYY-MM-DD.jsonl), copied here from "
+                        "/var/lib/chirp-recorder/KEY/rows on its machine")
+    p.add_argument("--json", action="store_true")
+
     p = sub.add_parser("scout", help="Watch radiod's spectrum for chirp sweeps")
     p.add_argument("key", help="Instance key (AC0G-B4)")
     p.add_argument("--dry-run", action="store_true",
@@ -443,7 +497,7 @@ _HANDLERS = {"version": _handle_version, "daemon": _handle_daemon,
              "inventory": _handle_inventory, "validate": _handle_validate,
              "status": _handle_status, "stations": _handle_stations,
              "config": _handle_config, "replay": _handle_replay,
-             "compare": _handle_compare, "scout": _handle_scout,
+             "compare": _handle_compare, "agree": _handle_agree, "scout": _handle_scout,
              "scout-replay": _handle_scout_replay}
 
 

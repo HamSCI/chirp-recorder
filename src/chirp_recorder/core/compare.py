@@ -492,12 +492,14 @@ def read_sink_rows(db: Path, *, producer: str, reporter_id: str, since_iso: str,
 
 def read_jsonl_rows(rows_dir: Path, *, reporter_id: str, since_iso: str,
                     until_iso: str, require_table: bool = True,
-                    pattern: str = "????-??-??.jsonl", day_of=lambda stem: stem) -> list[dict]:
+                    pattern: str = "????-??-??.jsonl", day_of=lambda stem: stem,
+                    captures: bool = False) -> list[dict]:
     """Arrival rows from chirp-recorder's own daily JSONL (<output_dir>/rows/
     YYYY-MM-DD.jsonl), for one reporter, since <= time < until.
 
     The writer keeps this copy on the station and nothing drains it, unlike
-    the sink's queue.  Lines that do not parse are skipped."""
+    the sink's queue.  Lines that do not parse are skipped.  ``captures``
+    keeps the capture rows too, and each row its "table"."""
     d = Path(rows_dir)
     if not d.is_dir():
         return []
@@ -516,11 +518,14 @@ def read_jsonl_rows(rows_dir: Path, *, reporter_id: str, since_iso: str,
             if not isinstance(r, dict):
                 continue
             table = r.get("table", None if not require_table else "")
+            if captures and table == "capture":
+                table = "arrival"
             if (table not in ("arrival", None) or (require_table and table != "arrival")
                     or r.get("reporter_id") != reporter_id
                     or not (since_iso <= str(r.get("time", "")) < until_iso)):
                 continue
-            r.pop("table", None)
+            if not captures:
+                r.pop("table", None)
             out.append(r)
     return out
 
