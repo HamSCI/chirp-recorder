@@ -37,7 +37,7 @@ from __future__ import annotations
 import bisect
 import math
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
@@ -129,11 +129,27 @@ def _diffs(a: list, b: list, period_ns: int) -> list:
 def _slipped(a: list, b: list, period_ns: int) -> bool:
     """True when one common shift lines up at least 60 % of the shorter list
     (and three arrivals), and two more than no shift does."""
-    def lined_up(s):
-        return sum(abs(d) <= MATCH_NS for d in _diffs([x + s for x in a], b, period_ns))
-    need = max(3, math.ceil(0.6 * min(len(a), len(b))), lined_up(0) + 2)
-    return any(abs(s) > MATCH_NS and lined_up(s) >= need
-               for s in {_wrap(y - x, period_ns) for x in a for y in b})
+    at_rest = sum(abs(d) <= MATCH_NS for d in _diffs(a, b, period_ns))
+    need = max(3, math.ceil(0.6 * min(len(a), len(b))), at_rest + 2)
+    # Every shift that lines some pair up, with the arrival of ``a`` it moves.
+    # A window 2*MATCH_NS wide slides over them, so the work grows with the
+    # number of pairs; a lap either side closes the sweep period on itself.
+    pairs = sorted((_wrap(y - x, period_ns), i) for i, x in enumerate(a) for y in b)
+    laps = [(s + lap, i) for lap in (-period_ns, 0, period_ns) for s, i in pairs]
+    held: Counter = Counter()
+    lo = hi = 0
+    for s, _ in pairs:
+        while hi < len(laps) and laps[hi][0] <= s + MATCH_NS:
+            held[laps[hi][1]] += 1
+            hi += 1
+        while laps[lo][0] < s - MATCH_NS:
+            held[laps[lo][1]] -= 1
+            if not held[laps[lo][1]]:
+                del held[laps[lo][1]]
+            lo += 1
+        if abs(s) > MATCH_NS and len(held) >= need:
+            return True
+    return False
 
 
 def _share(v: list) -> float:

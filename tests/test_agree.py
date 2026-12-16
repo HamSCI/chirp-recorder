@@ -3,6 +3,7 @@
 It replaces agreement with codar-sounder as the retirement test: codar-sounder's
 own times disagree between AC0G-B4 and AC0G-SIGMA by milliseconds (2026-12-16),
 so nothing correct could pass against it."""
+import math
 import json
 import random
 
@@ -180,3 +181,43 @@ def test_the_verdict_is_json():
     json.loads(json.dumps(d, allow_nan=False))
     assert d["basis"] == "neighbour"
     assert {"name", "value", "limit", "gating", "passed"} <= set(d["rows"][0])
+
+
+def _slipped_by_trying_every_shift(a, b, period_ns):
+    from chirp_recorder.core import agree as A
+
+    def lined_up(s):
+        return sum(abs(d) <= A.MATCH_NS for d in A._diffs([x + s for x in a], b, period_ns))
+    need = max(3, math.ceil(0.6 * min(len(a), len(b))), lined_up(0) + 2)
+    return any(abs(s) > A.MATCH_NS and lined_up(s) >= need
+               for s in {A._wrap(y - x, period_ns) for x in a for y in b})
+
+
+def test_the_shift_search_answers_as_trying_every_shift_would():
+    from chirp_recorder.core import agree as A
+    rng, period, seen = random.Random(1), 1_000_000, set()
+    for _ in range(3000):
+        a = [rng.randrange(period) for _ in range(rng.randint(3, 8))]
+        move = rng.choice([0, 60_000, 499_990, -499_990, rng.randrange(period)])
+        b = [(x + move + rng.randint(-60_000, 60_000)) % period
+             for x in a if rng.random() < 0.8] + [rng.randrange(period)]
+        want = _slipped_by_trying_every_shift(a, b, period)
+        assert A._slipped(a, b, period) is want, (a, b)
+        seen.add(want)
+    assert seen == {True, False}
+
+
+def test_a_crowded_interval_costs_its_square_not_its_fourth_power(monkeypatch):
+    """The neighbour's rows come from another machine; a file crowded with
+    arrivals must not hang the check."""
+    from chirp_recorder.core import agree as A
+    calls, real = [0], A._wrap
+
+    def counted(ns, period_ns):
+        calls[0] += 1
+        return real(ns, period_ns)
+    monkeypatch.setattr(A, "_wrap", counted)
+    rng = random.Random(2)
+    a, b = ([rng.randrange(1_000_000_000) for _ in range(40)] for _ in "ab")
+    assert not A._slipped(a, b, 1_000_000_000)      # no shift ends the search early
+    assert calls[0] <= 4 * 40 * 40
