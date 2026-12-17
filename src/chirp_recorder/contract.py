@@ -40,6 +40,8 @@ def channel_dicts(channels: list[ChannelPlan]) -> list[dict]:
     return [{
         "name": c.name, "radiod": c.status, "centre_hz": c.centre_hz,
         "sample_rate_hz": c.sample_rate_hz,
+        **({} if c.dechirp is None else
+           {"delay_window_ms": [round(w * 1e3, 6) for w in c.dechirp.window_s]}),
         "groups": [{"group_key": g.waveform.group_key(), "tx_ids": list(g.tx_ids)}
                    for g in c.groups],
     } for c in channels]

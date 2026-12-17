@@ -43,6 +43,11 @@ RTP is 32 bits and wraps.  Gap tests and first_rtp arithmetic work modulo 2**32;
 of `n` samples from the first sample of a run of contiguous RTP.  A gap leaves
 the grid where it is and skips to the next boundary; a restart (a jump too
 large or too backward to be loss) begins a new grid at the packet it meets.
+
+A plan with `dechirp` asks radiod for the sweep as well (core/sweep.py, on the
+poll thread).  Its grid starts at a sweep's start, so an interval holds whole
+sweeps; an interval that the sweep did not cover throughout is dropped; and
+Interval.sweep says where the sweeps fall.
 """
 from __future__ import annotations
 
@@ -58,7 +63,9 @@ from typing import Callable, Iterator, Optional
 import numpy as np
 from hamsci_dsp.counter_map import CounterMap, CounterPoll
 
-from chirp_recorder.core.channels import USABLE_FRACTION, ChannelPlan
+from chirp_recorder.core.channels import (RADIOD_BLOCK_S, USABLE_FRACTION, ChannelPlan,
+                                          SweepGrid)
+from chirp_recorder.core.sweep import SweepRefused, SweepTender
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +97,7 @@ class Interval:
     input_epoch_gps_s: float
     channel: str
     status_pair: StatusPair
+    sweep: Optional[SweepGrid] = None      # set on a channel radiod dechirps
 
 
 def _make_control(status: str):
@@ -258,12 +266,18 @@ class RawChannelSource:
                  poll_period_s: Optional[float] = 3.0, poll_spacing_s: float = 0.05,
                  roll_s: float = 3600.0, fit_wait_s: float = 15.0,
                  silence_s: float = 10.0, lifetime_frames: Optional[int] = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 anchor_reader: Optional[Callable] = None):
         self.plan = plan
         self.rate = int(plan.sample_rate_hz)
         self.n = int(round(interval_s * self.rate))
         if self.n <= 0:
             raise ValueError("interval_s must hold at least one sample")
+        self._tender: Optional[SweepTender] = None
+        if plan.dechirp is not None:
+            self._tender = self._make_tender(anchor_reader)
+        self._sweep_origin: Optional[tuple[int, int]] = None   # (spell id, RTP of a sweep's start)
+        self._grid_spell: Optional[int] = None                 # the spell the grid follows
         self._control = control
         self._owns_control = control is None
         self._stream_factory = stream_factory or _KaStream
@@ -280,7 +294,8 @@ class RawChannelSource:
         self._stats = {"gaps": 0, "restarts": 0, "discarded": 0, "epochs": 0,
                        "delivered": 0, "queue_full": 0, "rolls": 0,
                        "rejected_polls": 0, "breaks": 0, "break_dropped": 0,
-                       "outlier_polls": 0, "stream_breaks": 0}
+                       "outlier_polls": 0, "stream_breaks": 0,
+                       "sweep_commands": 0, "sweep_dropped": 0}
         # assembly state, owned by the stream callback
         self._gen = 0
         self._expected_rtp: Optional[int] = None
@@ -302,6 +317,19 @@ class RawChannelSource:
         self._poller: Optional[threading.Thread] = None
         self._released = False
         self._fatal: Optional[Exception] = None
+
+    def _make_tender(self, anchor_reader) -> SweepTender:
+        from chirp_recorder.core import timing      # timing imports this module
+        if len(self.plan.groups) != 1:
+            raise ValueError(f"channel {self.plan.name}: a dechirped channel holds one group")
+        wf = self.plan.groups[0].waveform
+        self._sweep_n = int(round(wf.period_s * self.rate))
+        if self.n % self._sweep_n:
+            raise ValueError(f"channel {self.plan.name}: interval_s must hold whole sweeps")
+        return SweepTender(self.plan.dechirp, wf, self.plan.name,
+                           anchor_reader or (lambda: timing.anchor_for(self.plan.status)),
+                           timing.GPS_UTC_OFFSET - timing.GPS_LEAP_SECONDS,
+                           timing.SAME_RUN_TOL_S)
 
     @property
     def stats(self) -> dict:
@@ -356,6 +384,23 @@ class RawChannelSource:
 
     def _align(self, rtp: int) -> None:
         """Compare an arriving RTP with the grid; a gap or a restart ends here."""
+        self._align_stream(rtp)
+        origin = self._sweep_origin
+        if origin is not None and origin[0] != self._grid_spell:
+            self._regrid(rtp, *origin)
+
+    def _regrid(self, rtp: int, spell: int, at: int) -> None:
+        """Start a new grid at the next sweep.  The RTP runs on: the counter map holds."""
+        if self._filled > 0 and self._pos // self.n > self._counted_k:
+            self._bump("discarded")
+        ahead = _s32(at - rtp) % self._sweep_n
+        self._reset_grid((rtp + ahead - self.n) & _MASK)
+        self._pos = self.n - ahead
+        self._drop_through = self.n
+        self._counted_k = 0
+        self._grid_spell = spell
+
+    def _align_stream(self, rtp: int) -> None:
         if self._r0 is None:
             self._reset_grid(rtp)
             return
@@ -534,11 +579,50 @@ class RawChannelSource:
             self._bump("rejected_polls")
             return
         self._attach(g0, p)
+        if self._tender is not None:
+            self._tend_sweep(g0, p, reply)
         if self._lifetime and self._started:
             try:
                 self._control.set_channel_lifetime(self._ssrc, int(self._lifetime))
             except Exception as exc:  # noqa: BLE001
                 log.warning("lifetime refresh of %s failed: %s", self.plan.name, exc)
+
+    def _tend_sweep(self, g: int, p: CounterPoll, reply) -> None:
+        """Let the tender read this poll; send the command it asks for."""
+        with self._lock:
+            segs = self._segs.get(g)
+            seg = segs[-1] if segs else None
+            if seg is None or seg.map is None or not _agrees(seg.map, p):
+                return
+            m = seg.map
+            if m.ilen / m.input_samprate > RADIOD_BLOCK_S * 1.0001:
+                self._fail(SweepRefused(f"radiod's blocks run {m.ilen / m.input_samprate * 1e3:g} ms; "
+                                        f"the passband of {self.plan.name} allows for "
+                                        f"{RADIOD_BLOCK_S * 1e3:g} ms"))
+                return
+            try:
+                start = self._tender.poll(reply, p, m, seg.run)
+            except SweepRefused as exc:
+                self._fail(exc)
+                return
+            spell = self._tender.current()
+            if spell is not None:
+                # the first output sample at or after a sweep's start, near this poll
+                ahead = ((spell.onset_index - p.input_samples) * m.olen / m.ilen) % self._sweep_n
+                at = (p.rtp_timesnap + int(np.ceil(ahead - 1e-6))) & _MASK
+                self._sweep_origin = (spell.id, at)
+        if start is None:
+            return
+        self._bump("sweep_commands")
+        wf = self.plan.groups[0].waveform
+        try:
+            self._control.set_sweep(self._ssrc, wf.rate_hz_per_s, wf.period_s, None, start)
+        except Exception as exc:  # noqa: BLE001 - the tender sends it again
+            log.warning("sweep command for %s failed: %s", self.plan.name, exc)
+
+    def _fail(self, exc: Exception) -> None:
+        self._fatal = exc
+        self._stopped.set()
 
     def _fitted(self, g: int) -> bool:
         segs = self._segs.get(g)
@@ -696,6 +780,23 @@ class RawChannelSource:
                     return None
             time.sleep(0.02)
 
+    def _await_sweep(self, run: int, first: int, end: int):
+        """The sweep spell that covers the interval, or None: dropped."""
+        deadline = self._clock() + self._fit_wait_s
+        while True:
+            with self._lock:
+                kind, spell = self._tender.verdict(run, first, end)
+            if kind == "ok":
+                return spell
+            if kind == "drop" or self._stopped.is_set() or self._clock() >= deadline:
+                break
+            time.sleep(0.02)
+        self._bump("sweep_dropped")
+        if not self._stopped.is_set():
+            log.error("interval at rtp %d of %s: radiod's sweep did not cover it throughout; "
+                      "discarded", first, self.plan.name)
+        return None
+
     def _pair_for(self, run: int, first_rtp: int, seg: _Segment) -> Optional[StatusPair]:
         """The nearest poll at or before first_rtp that belongs to seg: after
         its start and agreeing with its map (a poll from before a skip, even
@@ -733,8 +834,18 @@ class RawChannelSource:
                       self.plan.name)
             self._bump("discarded")
             return None
-        return Interval(samples=buf, first_rtp=first_rtp,
-                        first_input_index=m.input_index(first_rtp),
+        first_index = m.input_index(first_rtp)
+        sweep = None
+        if self._tender is not None:
+            spell = self._await_sweep(run, first_rtp, (first_rtp + len(buf)) & _MASK)
+            if spell is None:
+                self._bump("discarded")
+                return None
+            sweep = SweepGrid(
+                onset=((spell.onset_index - first_index) * m.olen / m.ilen) % self._sweep_n,
+                block0=_s32(m.rtp_ref - first_rtp) % m.olen, olen=m.olen)
+        return Interval(samples=buf, first_rtp=first_rtp, sweep=sweep,
+                        first_input_index=first_index,
                         input_samprate=m.input_samprate,
                         input_epoch_gps_s=m.input_epoch_gps_s,
                         channel=self.plan.name, status_pair=pair)
@@ -745,10 +856,14 @@ class RawChannelSource:
         if self._control is None:
             self._control = _make_control(self.plan.status)
         half = USABLE_FRACTION * self.rate / 2
+        freq, low, high = float(self.plan.centre_hz), -half, half
+        if self.plan.dechirp is not None:
+            d = self.plan.dechirp
+            freq, low, high = d.start_hz, d.low_hz, d.high_hz
         self._ensure_kwargs = dict(
-            frequency_hz=float(self.plan.centre_hz), preset="iq",
+            frequency_hz=freq, preset="iq",
             sample_rate=self.rate, encoding=F32LE,
-            agc_enable=0, gain=0.0, low_edge=-half, high_edge=half)
+            agc_enable=0, gain=0.0, low_edge=low, high_edge=high)
         if self._lifetime:
             self._ensure_kwargs["lifetime"] = int(self._lifetime)
         try:
@@ -763,6 +878,14 @@ class RawChannelSource:
             if not self._fitted(0):
                 raise RuntimeError(f"no counter map for {self.plan.name}: status "
                                    "polls never agreed")
+            while self._tender is not None and self._tender.current() is None:
+                if self._stopped.is_set():      # refused (_fatal), or stopped meanwhile
+                    break
+                if self._poll_spacing_s:
+                    time.sleep(self._poll_spacing_s)
+                self.poll_once()
+            if self._fatal is not None:
+                raise self._fatal
             self._last_packet_t = self._clock()
             self._stream = self._stream_factory(info, self._on_packet, self._on_lost,
                                                 self._on_break)

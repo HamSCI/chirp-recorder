@@ -36,6 +36,12 @@ transmitters = ["AGL1"]
 # A codar-sounder value does not carry over (opposite sign, no UTC reference).
 # Re-derive it from the rows: (delay_ns - path delay) * sample_rate_hz / 1e9.
 # tdma_offset_samples = { AGL1 = 0 }
+# Let radiod remove the sweep (docs/DECHIRP.md): about a ninth of the CPU and a
+# sixteenth of the data, for one group of transmitters and one window of delays.
+# Echoes outside the window go unheard, so choose it from raw rows of the same
+# channel first.  Leave sample_rate_hz out; the window sets it.
+# dechirp = true
+# delay_window_ms = [-30, 110]
 
 # The scout watches radiod's spectrum (never IQ) for chirp sweeps and sends
 # sweep and scout_dwell rows.  Off by default.  Uncomment to tune; every key shows

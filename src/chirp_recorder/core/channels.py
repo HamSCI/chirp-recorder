@@ -96,6 +96,22 @@ class ChannelPlan:
     dechirp: Optional[Dechirp] = None
 
 
+def dechirped_plan(name: str, status: str, centre_hz: float, groups: tuple[Group, ...],
+                   window_s: tuple[float, float], interval_s: float) -> ChannelPlan:
+    """A plan for a channel radiod dechirps, or ValueError."""
+    if len(groups) != 1:
+        raise ValueError("radiod removes one sweep per channel: a dechirped channel holds one "
+                         f"group of transmitters, not {len(groups)}")
+    wf = groups[0].waveform
+    if centre_hz != wf.centre_hz:
+        raise ValueError(f"centre_hz must be the group's own centre, {wf.centre_hz:.10g} Hz")
+    sweeps = interval_s / wf.period_s
+    if abs(sweeps - round(sweeps)) > 1e-9:
+        raise ValueError(f"interval_s = {interval_s:g} must hold whole sweeps of {wf.period_s:g} s")
+    d = dechirp_for(wf, window_s)
+    return ChannelPlan(name, status, centre_hz, d.sample_rate_hz, groups, dechirp=d)
+
+
 def groups_for(txs: list[Transmitter]) -> tuple[Group, ...]:
     """One group per waveform group key, in first-seen order."""
     by_key: dict[str, tuple[Waveform, list[str]]] = {}
@@ -136,6 +152,9 @@ def channel_errors(ch: ChannelPlan, txs: dict[str, Transmitter]) -> list[str]:
     errs: list[str] = []
     if ch.status.strip().startswith("<"):
         errs.append(f"channel {ch.name}: status {ch.status!r} is a placeholder")
+    if ch.dechirp is not None:          # dechirped_plan made every other check
+        return errs + [f"channel {ch.name}: transmitter {t} is not in the catalogue"
+                       for g in ch.groups for t in g.tx_ids if t not in txs]
     half_usable = USABLE_FRACTION * ch.sample_rate_hz / 2
     for g in ch.groups:
         for tid in g.tx_ids:

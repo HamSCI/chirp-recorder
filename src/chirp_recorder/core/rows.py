@@ -27,7 +27,7 @@ def _g(x: float) -> str:
 def rows_for_group(result, *, label, reporter_id: str, radiod: str, channel: str,
                    duration_s: float, detector_version: str, input_epoch_gps_s: float,
                    interval_s: float, position_source: str,
-                   ring_ref: str = "") -> tuple[dict, list[dict]]:
+                   ring_ref: str = "", dechirp=None) -> tuple[dict, list[dict]]:
     """(capture_row, [arrival_rows]) for one group's result on one interval."""
     wf = result.group.waveform
     period_s = wf.period_s
@@ -42,6 +42,9 @@ def rows_for_group(result, *, label, reporter_id: str, radiod: str, channel: str
                sweep_repetition_hz=_g(1.0 / period_s),
                gate_period_us=_g(gate_s * 1e6) if gate_s else "",
                gate_phase_us="0", position_source=position_source)
+    if dechirp is not None:         # the group's echoes outside this window went unheard
+        eng.update(dechirped_by="radiod",
+                   delay_window_ms=":".join(_g(w * 1e3) for w in dechirp.window_s))
     prov = dict(label.provenance)
 
     arrivals = []

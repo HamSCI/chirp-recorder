@@ -200,3 +200,52 @@ def test_physics_unknown_key_and_bad_tdma_listed(tmp_path):
     with pytest.raises(ConfigError) as e:
         load_instance("AC0G-T7", tmp_path)
     assert "bogus" in str(e.value) and "tdma_offset_samples" in str(e.value)
+
+
+# --- channels radiod dechirps (docs/DECHIRP.md) --------------------------------
+_STATION = 'receiver_lat = 38.5\nreceiver_lon = -95.5\ngrid_square = "EM18"'
+_SWEPT = "dechirp = true\ndelay_window_ms = [-30, 110]"
+
+
+def _swept(tmp_path, extra=_SWEPT, rate="", ids='"SGRV", "OBSP"', centre="4450500.0"):
+    d = _one(tmp_path, _STATION, extra)
+    p = d / "AC0G-T7.toml"
+    out = []
+    for line in p.read_text().splitlines():
+        if line.startswith("sample_rate_hz"):
+            line = rate
+        elif line.startswith("transmitters"):
+            line = f"transmitters = [{ids}]"
+        elif line.startswith("centre_hz"):
+            line = f"centre_hz = {centre}"
+        out.append(line)
+    p.write_text("\n".join(out))
+    return d
+
+
+def test_a_dechirped_channel_takes_its_rate_from_the_window(tmp_path):
+    plan = load_instance("AC0G-T7", _swept(tmp_path)).channels[0]
+    assert plan.sample_rate_hz == 8_000
+    assert plan.dechirp.window_s == (-0.030, 0.110)
+    assert len(plan.groups) == 1 and plan.groups[0].tx_ids == ("SGRV", "OBSP")
+
+
+def test_a_raw_channel_has_no_dechirp(tmp_path):
+    assert load_instance("AC0G-T7", _one(tmp_path, _STATION)).channels[0].dechirp is None
+    assert load_instance("AC0G-T7", _one(tmp_path, _STATION, "dechirp = false")).channels[0].dechirp is None
+
+
+@pytest.mark.parametrize("kw,why", [
+    (dict(extra="dechirp = true"), "delay_window_ms"),
+    (dict(extra="delay_window_ms = [-30, 110]"), "dechirp = true"),
+    (dict(extra='dechirp = "yes"\ndelay_window_ms = [-30, 110]'), "true or false"),
+    (dict(extra="dechirp = true\ndelay_window_ms = [110, -30]"), "window"),
+    (dict(extra="dechirp = true\ndelay_window_ms = [-30]"), "delay_window_ms"),
+    (dict(rate="sample_rate_hz = 128000"), "leave sample_rate_hz out"),
+    (dict(extra=_SWEPT + "\ntdma_offset_samples = { SGRV = 0 }"), "raw IQ"),
+    (dict(ids='"SGRV", "VIEW"'), "one group"),
+    (dict(centre="4460000.0"), "centre_hz"),
+])
+def test_what_a_dechirped_channel_refuses(tmp_path, kw, why):
+    with pytest.raises(ConfigError, match=why):
+        load_instance("AC0G-T7", _swept(tmp_path, **kw))

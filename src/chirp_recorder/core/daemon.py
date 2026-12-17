@@ -33,6 +33,7 @@ from chirp_recorder.config import InstanceConfig, physics_settings
 from chirp_recorder.core.capacity import IdleMeter, admit, load_costs, read_headroom
 from chirp_recorder.core.catalogue import load_seed
 from chirp_recorder.core.channels import ChannelPlan
+from chirp_recorder.core.dechirped import detect_dechirped
 from chirp_recorder.core.detect import detect_group
 from chirp_recorder.core.rows import rows_for_group
 from chirp_recorder.core.source import RawChannelSource
@@ -217,7 +218,11 @@ class ChannelWorker(threading.Thread):
         t0 = time.perf_counter()
         groups = list(self.plan.groups)
 
+        d = self.plan.dechirp
+
         def detect(group):
+            if d is not None:
+                return detect_dechirped(iv.samples, dechirp=d, group=group, grid=iv.sweep)
             return detect_group(iv.samples, fs=self.plan.sample_rate_hz,
                                 channel_centre_hz=self.plan.centre_hz, group=group)
 
@@ -235,7 +240,7 @@ class ChannelWorker(threading.Thread):
                 radiod=self.plan.status, channel=self.plan.name, duration_s=duration,
                 detector_version=detector_version,
                 input_epoch_gps_s=iv.input_epoch_gps_s, interval_s=self.interval_s,
-                position_source=self.position_source)
+                position_source=self.position_source, dechirp=d)
             phases = []
             period_s = group.waveform.period_s
             for i, a in enumerate(result.arrivals):
@@ -400,8 +405,11 @@ class Daemon:
     def _describe(plan: ChannelPlan) -> str:
         groups = "; ".join(f"{g.waveform.centre_hz / 1e6:.4f} MHz: {', '.join(g.tx_ids)}"
                            for g in plan.groups)
+        d = plan.dechirp
+        how = "" if d is None else (f" dechirped by radiod, delays {d.window_s[0] * 1e3:g} to "
+                                    f"{d.window_s[1] * 1e3:g} ms")
         return (f"channel {plan.name}: radiod {plan.status}, centre "
-                f"{plan.centre_hz / 1e6:.4f} MHz, {plan.sample_rate_hz} S/s, groups [{groups}]")
+                f"{plan.centre_hz / 1e6:.4f} MHz, {plan.sample_rate_hz} S/s{how}, groups [{groups}]")
 
     def start_workers(self) -> None:
         if self._measure_asked and not self.measure:

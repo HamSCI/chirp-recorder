@@ -20,7 +20,7 @@ from typing import Any, Optional
 from chirp_recorder._reporter_id import to_key
 from chirp_recorder.core.catalogue import Transmitter, load_seed
 from chirp_recorder.core.channels import (SAMPLE_RATES_HZ, ChannelPlan,
-                                          channel_errors, groups_for)
+                                          channel_errors, dechirped_plan, groups_for)
 from chirp_recorder.core.picker import DEFAULT_REACH_KM
 
 try:
@@ -304,7 +304,22 @@ def load_instance(key: str, etc: Path = DEFAULT_ETC,
             errs.append(f"{label}: status is missing"); bad = True
         if isinstance(centre, bool) or not isinstance(centre, (int, float)) or centre <= 0:
             errs.append(f"{label}: centre_hz is missing or not positive"); bad = True
-        if rate not in SAMPLE_RATES_HZ:
+        dechirp = blk.get("dechirp", False)
+        window = blk.get("delay_window_ms")
+        if not isinstance(dechirp, bool):
+            errs.append(f"{label}: dechirp must be true or false"); bad = True
+            dechirp = False
+        if dechirp:
+            if rate is not None:
+                errs.append(f"{label}: dechirp = true sets the rate from delay_window_ms; "
+                            "leave sample_rate_hz out"); bad = True
+            if not isinstance(window, list) or len(window) != 2 or not all(
+                    isinstance(w, (int, float)) and not isinstance(w, bool) for w in window):
+                errs.append(f"{label}: dechirp = true needs delay_window_ms = [low, high], the "
+                            "delays to hear, in milliseconds after the sweep's onset on UTC"); bad = True
+        elif window is not None:
+            errs.append(f"{label}: delay_window_ms needs dechirp = true"); bad = True
+        elif rate not in SAMPLE_RATES_HZ:
             errs.append(f"{label}: sample_rate_hz = {rate!r} must be one of {SAMPLE_RATES_HZ}")
             bad = True
         if not isinstance(ids, list) or not ids or not all(isinstance(x, str) for x in ids):
@@ -319,13 +334,24 @@ def load_instance(key: str, etc: Path = DEFAULT_ETC,
         elif set(tdma) - set(ids):
             errs.append(f"{label}: tdma_offset_samples names "
                         f"{sorted(set(tdma) - set(ids))}, not among its transmitters")
+        elif dechirp and tdma:
+            errs.append(f"{label}: tdma_offset_samples feeds the physics stopgap, which needs "
+                        "raw IQ; a dechirped channel sends none"); bad = True
         unknown = [x for x in ids if x not in seed]
         for x in unknown:
             errs.append(f"{label}: transmitter {x} is not in the seed catalogue")
         if bad or unknown:
             continue
-        plan = ChannelPlan(name, status, float(centre), int(rate),
-                           groups_for([seed[x] for x in ids]))
+        groups = groups_for([seed[x] for x in ids])
+        if dechirp:
+            try:
+                plan = dechirped_plan(name, status, float(centre), groups,
+                                      (window[0] / 1e3, window[1] / 1e3), float(interval_s))
+            except ValueError as e:
+                errs.append(f"{label}: {e}")
+                continue
+        else:
+            plan = ChannelPlan(name, status, float(centre), int(rate), groups)
         errs.extend(channel_errors(plan, seed))
         channels.append(plan)
 

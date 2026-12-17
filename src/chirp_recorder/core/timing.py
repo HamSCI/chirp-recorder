@@ -144,6 +144,15 @@ def chain_delay_from_env(radiod_id: str, path: Path = COORDINATION_ENV) -> Optio
     return None
 
 
+def anchor_for(status: str, path: Path = ANCHOR_PATH, *, clock_ns=time.time_ns):
+    """The fresh T6 anchor of this radiod, or None.  For placing a sweep, which
+    the label then checks; a label itself comes from Tie.decide."""
+    a = read_t6_anchor(Path(path), now_ns=clock_ns())
+    if a is None or normalise_status(a.radiod_status) != normalise_status(status):
+        return None
+    return a
+
+
 def _radiod_utc_ns(iv: Interval) -> int:
     p = iv.status_pair
     delta = _s32(iv.first_rtp - p.rtp_timesnap)

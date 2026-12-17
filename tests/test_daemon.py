@@ -270,7 +270,7 @@ def test_physics_spots_go_through_the_row_writer():
     spot = {"table": "spots"}
     phys = SimpleNamespace(feed=lambda iv, label: SimpleNamespace(spots=[spot]),
                            close=lambda: None)
-    plan = SimpleNamespace(name="c", status="s", centre_hz=4.463e6, sample_rate_hz=64000,
+    plan = SimpleNamespace(name="c", status="s", dechirp=None, centre_hz=4.463e6, sample_rate_hz=64000,
                            groups=())
     label = SimpleNamespace(delay_basis="radiod")
     w = ChannelWorker(plan, source_factory=None, tie=SimpleNamespace(label=lambda iv: label),
@@ -286,7 +286,7 @@ def test_a_physics_failure_leaves_detection(fake_sources):
     def boom(iv, label):
         raise RuntimeError("x")
     phys = SimpleNamespace(feed=boom, close=lambda: None)
-    plan = SimpleNamespace(name="c", status="s", centre_hz=4.463e6, sample_rate_hz=64000,
+    plan = SimpleNamespace(name="c", status="s", dechirp=None, centre_hz=4.463e6, sample_rate_hz=64000,
                            groups=())
     w = ChannelWorker(plan, source_factory=None,
                       tie=SimpleNamespace(label=lambda iv: SimpleNamespace(delay_basis="radiod")),
@@ -569,7 +569,7 @@ class _HoldingTie:
 
 
 def _holding_worker(tie, handled):
-    plan = SimpleNamespace(name="c", status="s", centre_hz=4.463e6, sample_rate_hz=64000, groups=())
+    plan = SimpleNamespace(name="c", status="s", dechirp=None, centre_hz=4.463e6, sample_rate_hz=64000, groups=())
     w = ChannelWorker(plan, source_factory=None, tie=tie,
                       writer=SimpleNamespace(put=lambda *a, **k: None),
                       interval_s=30, reporter_id="X", version="1")
@@ -622,3 +622,39 @@ def test_readmit_still_counts_running_memory_against_the_unit_cap(
     assert [w.plan.name for w in d.workers] == ["c4463"]
     d.readmit()
     assert [w.plan.name for w in d.workers] == ["c4463"]
+
+
+def test_a_dechirped_channel_runs_the_dechirped_detector(tmp_path, monkeypatch):
+    """The worker hands the interval's sweep grid to the dechirped detector, and
+    the rows say who removed the sweep."""
+    from hamsci_dsp.chirp.waveform import Waveform
+
+    from chirp_recorder.core.channels import ChannelPlan, Group, SweepGrid, dechirp_for
+    from chirp_recorder.core.detect import GroupResult
+    wf = Waveform(4_450_500.0, -25_733.913, 1.0, None, None, 0.5)
+    d = dechirp_for(wf, (-0.030, 0.110))
+    plan = ChannelPlan("4.4505MHz", "b4-status.local", wf.centre_hz, d.sample_rate_hz,
+                       (Group(wf, ("T",)),), dechirp=d)
+    grid = SweepGrid(onset=0.0, block0=0, olen=160)
+    seen = {}
+
+    def det(samples, *, dechirp, group, grid):
+        seen.update(n=len(samples), dechirp=dechirp, group=group, grid=grid)
+        return GroupResult(group, 1, 1.0, 0.5, None, [], {})
+
+    monkeypatch.setattr(dm, "detect_dechirped", det)
+    monkeypatch.setattr(dm, "detect_group", lambda *a, **k: pytest.fail("raw detector ran"))
+    put = []
+    w = dm.ChannelWorker(
+        plan, source_factory=None, tie=None, interval_s=1.0, reporter_id="T", version="t",
+        writer=type("W", (), {"put": lambda self, *a, **k: put.append(a)})())
+    label = dm.Tie(radiod_status="x", anchor_path=tmp_path / "none").label(_swept_iv(grid))
+    w._handle(_swept_iv(grid), label)
+    assert seen == dict(n=8_000, dechirp=d, group=plan.groups[0], grid=grid)
+    eng = put[0][0]["engineering"]
+    assert eng["dechirped_by"] == "radiod" and eng["delay_window_ms"] == "-30:110"
+
+
+def _swept_iv(grid):
+    import dataclasses
+    return dataclasses.replace(_iv(0, "4.4505MHz"), samples=np.zeros(8_000, np.complex64), sweep=grid)

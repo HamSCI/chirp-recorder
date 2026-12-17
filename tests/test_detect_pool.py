@@ -50,7 +50,7 @@ def _worker(monkeypatch, groups, pool, puts, spots=("s",)):
     writer = SimpleNamespace(put=lambda *a, **k: puts.append((a, k)))
     phys = SimpleNamespace(feed=lambda iv, label: SimpleNamespace(spots=list(spots)),
                            close=lambda: None)
-    plan = SimpleNamespace(name="c", status="s", centre_hz=4.463e6, sample_rate_hz=64000,
+    plan = SimpleNamespace(name="c", status="s", dechirp=None, centre_hz=4.463e6, sample_rate_hz=64000,
                            groups=tuple(groups))
     label = SimpleNamespace(delay_basis="radiod", utc_ns=1_700_000_000_000_000_000)
     return ChannelWorker(plan, source_factory=None, tie=SimpleNamespace(label=lambda iv: label),
