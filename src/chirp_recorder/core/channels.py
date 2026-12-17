@@ -7,6 +7,7 @@ group.  channel_errors refuses any transmitter its channel cannot receive.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 from hamsci_dsp.chirp.waveform import Waveform, samples_per_period
 
@@ -22,13 +23,77 @@ class Group:
     tx_ids: tuple[str, ...]
 
 
+# Output rates for a channel radiod dechirps, slowest first.
+DECHIRP_RATES_HZ = (8_000, 12_000, 16_000, 24_000, 32_000, 48_000, 64_000)
+DECHIRP_USABLE = 0.47        # of the output rate, either side of zero
+DECHIRP_MARGIN_HZ = 300.0    # room for radiod's filter skirt
+RADIOD_BLOCK_S = 0.020       # the source refuses a radiod with longer blocks
+
+
+@dataclass(frozen=True)
+class Dechirp:
+    """How radiod removes one group's sweep (docs/DECHIRP.md).
+
+    radiod's oscillator starts its sweep `reference_s` after the period's
+    start on UTC, so an echo of delay tau leaves as a steady tone at
+    -rate * (tau - reference_s).  low_hz..high_hz passes the delays of
+    `window_s` (seconds, low and high) and nothing else is heard.
+    """
+    window_s: tuple[float, float]
+    sample_rate_hz: int
+    start_hz: float           # the sweep's start frequency: radiod's `freq`
+    low_hz: float
+    high_hz: float
+
+    @property
+    def reference_s(self) -> float:
+        return (self.window_s[0] + self.window_s[1]) / 2
+
+
+@dataclass(frozen=True)
+class SweepGrid:
+    """Where radiod's sweeps fall in an interval, in output samples from its
+    first sample: `onset`, any sweep's start (fractional), and `block0`, any
+    radiod block's first sample, with `olen` samples a block."""
+    onset: float
+    block0: int
+    olen: int
+
+
+def dechirp_for(wf: Waveform, window_s: tuple[float, float]) -> Dechirp:
+    """The channel that hears `window_s` of the waveform's delays, or ValueError."""
+    lo, hi = (float(w) for w in window_s)
+    if not (lo < hi and hi - lo < wf.period_s and -wf.period_s < lo and hi <= wf.period_s):
+        raise ValueError(f"delay window {lo * 1e3:g} to {hi * 1e3:g} ms must run upward and "
+                         f"hold less than one period ({wf.period_s:g} s)")
+    if wf.sweep_s is not None and wf.sweep_s != wf.period_s:
+        raise ValueError("a sweep shorter than its period breaks radiod's phase from sweep to sweep")
+    turns = wf.centre_hz * wf.period_s      # radiod's oscillator turns this often per sweep
+    if abs(turns - round(turns)) > 1e-6:
+        raise ValueError(f"centre x period = {turns!r} is not a whole number: radiod's sweeps "
+                         "would not start in phase, and Doppler would read wrong")
+    half = abs(wf.rate_hz_per_s) * (hi - lo) / 2
+    # radiod filters before it removes the sweep's run within one block
+    low = -half - abs(wf.rate_hz_per_s) * RADIOD_BLOCK_S - DECHIRP_MARGIN_HZ
+    high = half + DECHIRP_MARGIN_HZ
+    need = max(-low, high)
+    rate = next((r for r in DECHIRP_RATES_HZ if need <= DECHIRP_USABLE * r), None)
+    if rate is None:
+        raise ValueError(f"the window needs {2 * need:.0f} Hz, more than the top dechirped rate "
+                         f"({DECHIRP_RATES_HZ[-1]} Hz) holds; narrow it, or record raw IQ")
+    if wf.rate_hz_per_s > 0:
+        low, high = -high, -low
+    return Dechirp((lo, hi), rate, wf.centre_hz - wf.rate_hz_per_s * wf.period_s / 2, low, high)
+
+
 @dataclass(frozen=True)
 class ChannelPlan:
     name: str
     status: str
     centre_hz: float
-    sample_rate_hz: int
+    sample_rate_hz: int       # what radiod sends: the dechirped rate with `dechirp`
     groups: tuple[Group, ...]
+    dechirp: Optional[Dechirp] = None
 
 
 def groups_for(txs: list[Transmitter]) -> tuple[Group, ...]:

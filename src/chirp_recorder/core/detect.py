@@ -432,6 +432,61 @@ def _overlaps(c, comps, wf, fs, sigma_ns, dops, m) -> bool:
     return False
 
 
+def _measure(c, v, wf, *, margin: float, half_band: float, tau0_s: float, doppler_free) -> Arrival:
+    """One kept component's row values, from its slow-time series ``v`` (one
+    complex value per sweep).  ``doppler_free(hz)`` re-measures the delay with
+    that Doppler removed.  Shared by the raw and the dechirped paths."""
+    snr = 10 ** (c.level_db / 10)
+    sigma_stat = 1e9 * np.sqrt(3) / (np.pi * wf.bandwidth_hz() * np.sqrt(2 * snr * v.size))
+    sigma = float(sigma_stat)   # the refine's own bias measures < 4 ns: no term
+    rate, dop_raw, cph, coh, dop_sigma = _doppler(v, wf.period_s)
+    low = dop_raw is not None and coh < DOPPLER_MIN_COHERENCE
+    dop = None if low else dop_raw
+    sc = compute_scintillation(v, sample_rate_hz=1.0 / wf.period_s, convention=HF_OBLIQUE)
+    known = sc.confidence > 0
+    ambiguous = dop is not None and abs(dop) > DOPPLER_AMBIGUOUS / wf.period_s
+    clipped = False
+    tau0_ns = int(round(tau0_s * 1e9))
+    coupling_ns = abs((dop_raw or 0.0) / wf.rate_hz_per_s) * 1e9
+    if dop is not None and not ambiguous:
+        # Range-Doppler coupling, corrected (see _doppler_free_tau), and
+        # clipped against tau0.
+        tau_s, clipped = _clip_correction(
+            doppler_free(dop), tau0_s, dop,
+            wf.rate_hz_per_s, wf.period_s, margin_s=_clip_margin_s(sigma_stat))
+        tau_ns = int(round(tau_s * 1e9))
+        if clipped:
+            # tau0 keeps g * f/k of coupling, |g| <= 1
+            sigma = float(np.hypot(sigma, coupling_ns))
+        elif dop_sigma is not None:
+            # the correction moves the delay by up to |f/k|; its error by sigma_f/|k|
+            sigma = float(np.hypot(sigma, dop_sigma / abs(wf.rate_hz_per_s) * 1e9))
+    else:
+        # No usable Doppler: tau0.  Gated off (incoherent), the delay
+        # still holds up to |f/k| of coupling, and the incoherent fit
+        # sizes f fairly: that bound joins the sigma.  Ambiguous (may
+        # alias), the true |f| is at least the alias limit 0.4/P, so the
+        # bound never falls below it.
+        tau_ns = tau0_ns
+        if ambiguous:
+            f_bound = max(abs(dop_raw), DOPPLER_AMBIGUOUS / wf.period_s)
+            sigma = float(np.hypot(sigma, f_bound / abs(wf.rate_hz_per_s) * 1e9))
+        elif low:
+            sigma = float(np.hypot(sigma, coupling_ns))
+    return Arrival(
+        tau_ns=tau_ns, tau_uncorrected_ns=int(round(c.tau_s * 1e9)),
+        doppler_ambiguous=bool(ambiguous), delay_sigma_ns=float(sigma),
+        level_db=float(c.level_db), margin_db=float(margin), half_band_db=float(half_band),
+        clean_tag=c.tag, doppler_hz=dop, phase_rate=None if low else rate,
+        carrier_phase_rad=cph,
+        s4=float(sc.s4_index) if known else None,
+        sigma_phi_rad=float(sc.sigma_phi_rad) if known else None,
+        slow=tuple(np.asarray(v).tolist()),
+        doppler_coherence=coh, doppler_sigma_hz=dop_sigma,
+        doppler_low_coherence=bool(low), doppler_clipped=bool(clipped),
+        doppler_raw_hz=dop_raw, tau_zero_doppler_ns=tau0_ns)
+
+
 def detect_group(samples: np.ndarray, *, fs: int, channel_centre_hz: float,
                  group: Group) -> GroupResult:
     wf = group.waveform
@@ -462,7 +517,6 @@ def detect_group(samples: np.ndarray, *, fs: int, channel_centre_hz: float,
     arrivals = []
     kept = []
     dops: dict = {}
-    B = wf.bandwidth_hz()
     for c in comps:
         if c.tag != "A":
             rejected["rung"] = rejected.get("rung", 0) + 1
@@ -475,64 +529,16 @@ def detect_group(samples: np.ndarray, *, fs: int, channel_centre_hz: float,
         if margin < MARGIN_DB:
             rejected["null"] = rejected.get("null", 0) + 1
             continue
-        snr = 10 ** (c.level_db / 10)
-        sigma_stat = 1e9 * np.sqrt(3) / (np.pi * B * np.sqrt(2 * snr * m))
-        sigma = float(sigma_stat)   # the refine's own bias measures < 4 ns: no term
         v = _slow_time(R, fs, c.tau_s)
-        rate, dop_raw, cph, coh, dop_sigma = _doppler(v, wf.period_s)
-        low = dop_raw is not None and coh < DOPPLER_MIN_COHERENCE
-        dop = None if low else dop_raw
-        sc = compute_scintillation(v, sample_rate_hz=1.0 / wf.period_s,
-                                   convention=HF_OBLIQUE)
-        known = sc.confidence > 0
-        tau_raw_ns = int(round(c.tau_s * 1e9))
-        dops[id(c)] = dop
-        ambiguous = dop is not None and abs(dop) > DOPPLER_AMBIGUOUS / wf.period_s
-        clipped = False
         # tau0: CLEAN's arrival, refined with the other components removed and
         # no Doppler taken out.  Every row's delay comes from this estimator
         # or from the same refine with the Doppler removed.
         tau0_s = _refined_tau(sweeps, wf, fs, c.tau_s, 0.0, others=_others(comps, amps, c), R=R)
-        tau0_ns = int(round(tau0_s * 1e9))
-        coupling_ns = abs((dop_raw or 0.0) / wf.rate_hz_per_s) * 1e9
-        if dop is not None and not ambiguous:
-            # Range-Doppler coupling, corrected (see _doppler_free_tau), and
-            # clipped against tau0.
-            tau_s, clipped = _clip_correction(
-                _doppler_free_tau(sweeps, wf, fs, c.tau_s, dop), tau0_s, dop,
-                wf.rate_hz_per_s, wf.period_s, margin_s=_clip_margin_s(sigma_stat))
-            tau_ns = int(round(tau_s * 1e9))
-            if clipped:
-                # tau0 keeps g * f/k of coupling, |g| <= 1
-                sigma = float(np.hypot(sigma, coupling_ns))
-            elif dop_sigma is not None:
-                # the correction moves the delay by up to |f/k|; its error by sigma_f/|k|
-                sigma = float(np.hypot(sigma, dop_sigma / abs(wf.rate_hz_per_s) * 1e9))
-        else:
-            # No usable Doppler: tau0.  Gated off (incoherent), the delay
-            # still holds up to |f/k| of coupling, and the incoherent fit
-            # sizes f fairly: that bound joins the sigma.  Ambiguous (may
-            # alias), the true |f| is at least the alias limit 0.4/P, so the
-            # bound never falls below it.
-            tau_ns = tau0_ns
-            if ambiguous:
-                f_bound = max(abs(dop_raw), DOPPLER_AMBIGUOUS / wf.period_s)
-                sigma = float(np.hypot(sigma, f_bound / abs(wf.rate_hz_per_s) * 1e9))
-            elif low:
-                sigma = float(np.hypot(sigma, coupling_ns))
+        a = _measure(c, v, wf, margin=margin, half_band=hb, tau0_s=tau0_s,
+                     doppler_free=lambda dop, c=c: _doppler_free_tau(sweeps, wf, fs, c.tau_s, dop))
+        dops[id(c)] = a.doppler_hz
         kept.append(c)
-        arrivals.append(Arrival(
-            tau_ns=tau_ns, tau_uncorrected_ns=tau_raw_ns,
-            doppler_ambiguous=bool(ambiguous), delay_sigma_ns=float(sigma),
-            level_db=float(c.level_db), margin_db=float(margin), half_band_db=float(hb),
-            clean_tag=c.tag, doppler_hz=dop, phase_rate=None if low else rate,
-            carrier_phase_rad=cph,
-            s4=float(sc.s4_index) if known else None,
-            sigma_phi_rad=float(sc.sigma_phi_rad) if known else None,
-            slow=tuple(np.asarray(v).tolist()),
-            doppler_coherence=coh, doppler_sigma_hz=dop_sigma,
-            doppler_low_coherence=bool(low), doppler_clipped=bool(clipped),
-            doppler_raw_hz=dop_raw, tau_zero_doppler_ns=tau0_ns))
+        arrivals.append(a)
     arrivals = [replace(a, overlap_flag=_overlaps(c, comps, wf, fs, a.delay_sigma_ns, dops, m))
                 for a, c in zip(arrivals, kept)]
     return GroupResult(group, m, null_max, null_med, gate, arrivals, rejected,
