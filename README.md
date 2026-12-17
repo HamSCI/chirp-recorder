@@ -52,8 +52,15 @@ The config template lists every `[scout]` key with its default. The log is
 ## Capacity admission
 
 Before it opens a channel, the daemon checks that the machine has room
-(`core/capacity.py`).  CPU pressure comes from the services under
-`system.slice`: the worst `some avg60` among them.  A unit set to
+(`core/capacity.py`).  It measures free CPU as the idle time of the CPUs the
+unit may use, over the last minute, and keeps one core spare.  The load
+average plays no part: it counts short-lived threads and read 10 to 25 on a
+machine with five of twelve CPUs idle.  Each channel's cost comes from
+`data/costs.toml`.
+
+CPU pressure is a second guard, against a machine in real trouble.  It comes
+from the services under `system.slice`: the worst `some avg300` among them,
+refused above 25 %.  A unit set to
 `CPUWeight=idle` (grape-daily) waits by design, so the check skips any
 cgroup whose `cpu.idle` reads 1.  systemd writes `cpu.idle` only from
 version 252 on.  Debian 12 ships 252 and Debian 13 ships 257, so both
@@ -62,8 +69,13 @@ still counts, and a refusal names it.  With no cgroup tree the check
 falls back to `/proc/pressure/cpu`.
 
 A daemon that admits no channel stays up.  It reports "waiting" to
-systemd and checks again 60 s later, then at doubling steps up to
-15 min, and at once on SIGHUP.
+systemd and checks again every 60 s, and at once on SIGHUP.  When some
+channels record and others wait, the checks come at doubling steps up to
+15 min.
+
+`validate --json` and `inventory --json` report what the running daemon
+admitted.  With no daemon running they judge for themselves from a 2 s look;
+`validate --capacity-seconds 60` takes a full minute.
 
 ## Develop
 

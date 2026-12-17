@@ -9,7 +9,9 @@ headroom, and the chain delay coordination.env names for each of its radiods.
 """
 from __future__ import annotations
 
+import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -26,6 +28,7 @@ log = logging.getLogger(__name__)
 CONTRACT_VERSION = "0.8"
 DEPLOY_TOML = "/opt/git/sigmond/chirp-recorder/deploy.toml"
 LOG_DIR = "/var/log/chirp-recorder"
+DAEMON_STATE_MAX_AGE_S = 180.0      # the daemon writes its state every 60 s
 
 
 def instance_keys(etc: Path) -> list[str]:
@@ -42,13 +45,36 @@ def channel_dicts(channels: list[ChannelPlan]) -> list[dict]:
     } for c in channels]
 
 
-def capacity_for(cfg: InstanceConfig) -> dict:
-    """Admission.to_dict() (pre-flight C19) against live headroom."""
+def _daemon_admission(cfg: InstanceConfig) -> Optional[dict]:
+    """What the running daemon admitted, in Admission.to_dict()'s shape; None
+    when none runs, or it runs other channels than the config now names."""
+    try:
+        doc = json.loads(applied_state_path(cfg.output_dir).read_text())
+        age = time.time() - float(doc["written_epoch"])   # the host clock judges file age only
+        chans = doc["channels"]
+        if not 0 <= age <= DAEMON_STATE_MAX_AGE_S \
+                or [c["name"] for c in chans] != [c.name for c in cfg.channels]:
+            return None
+        return {"admitted": [c["name"] for c in chans if c["admission"] == "admitted"],
+                "refused": [[c["name"], c["refused_reason"]] for c in chans
+                            if c["admission"] != "admitted"],
+                "estimated": bool(doc["estimated_cost"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def capacity_for(cfg: InstanceConfig, window_s: Optional[float] = None) -> dict:
+    """The running daemon's admission; without one, or when ``window_s`` asks
+    for a fresh look, Admission.to_dict() (pre-flight C19) against live
+    headroom.  A guess beside a running daemon counts its channels twice."""
+    if window_s is None and (ran := _daemon_admission(cfg)) is not None:
+        return ran
     try:
         costs = load_costs()
     except Exception:  # noqa: BLE001  an unreadable costs file reads as nothing measured
         costs = {}
-    return admit(cfg.channels, read_headroom(), costs, __version__).to_dict()
+    head = read_headroom(**({} if window_s is None else {"window_s": window_s}))
+    return admit(cfg.channels, head, costs, __version__).to_dict()
 
 
 def chain_delays(cfg: InstanceConfig, coordination_env: Optional[Path] = None) -> dict:
@@ -151,7 +177,8 @@ def build_inventory(keys: list[str], etc: Path = DEFAULT_ETC, *,
     return payload
 
 
-def build_validate(keys: list[str], etc: Path = DEFAULT_ETC) -> dict:
+def build_validate(keys: list[str], etc: Path = DEFAULT_ETC, *,
+                   capacity_s: Optional[float] = None) -> dict:
     """validate --json.  With one instance in scope, `capacity` and `channels`
     sit at the top level; with several, each instance carries its own."""
     issues: list[dict] = []
@@ -167,7 +194,7 @@ def build_validate(keys: list[str], etc: Path = DEFAULT_ETC) -> dict:
         found = _warnings(cfg)
         issues.extend(found)
         per[key] = {"ok": True, "channels": channel_dicts(cfg.channels),
-                    "capacity": capacity_for(cfg),
+                    "capacity": capacity_for(cfg, capacity_s),
                     "timing_authority_applied": _read_applied(cfg)}
     if not keys:
         issues.append({"severity": "fail", "instance": "all",

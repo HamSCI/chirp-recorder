@@ -480,3 +480,13 @@ def test_an_ambiguous_row_carries_the_coupling_in_its_sigma(synth):
     coupling = max(abs(a.doppler_raw_hz), 0.4 / WF_4463.period_s) / abs(K_4463) * 1e9
     assert a.delay_sigma_ns == pytest.approx(np.hypot(stat, coupling))
     assert a.delay_sigma_ns > 15_000
+
+
+def test_replica_caches_stay_small():
+    """One entry holds a whole sweep (2 MB at 128 kS/s) keyed by an exact delay
+    that does not recur between intervals; 1.3 GB of them filled B4's unit."""
+    from hamsci_dsp.chirp import clean as C
+    from chirp_recorder.core import detect as D
+    assert D._template.cache_info().maxsize <= 64
+    assert C._response.cache_info().maxsize <= 64
+    assert not hasattr(D._template_response, "cache_info")     # it never hit

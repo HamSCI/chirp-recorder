@@ -29,8 +29,8 @@ def test_validate_uses_live_headroom(tmp_etc, configured, run_cli_out, monkeypat
         seen.append(head)
         return real(plans, head, costs, version, **kw)
     monkeypatch.setattr(contract, "admit", spy)
-    monkeypatch.setattr(contract, "read_headroom", lambda: Headroom(
-        cpu_psi_some_avg60=99.0, mem_psi_some_avg60=0.0, load1=0.0, online_cpus=4,
+    monkeypatch.setattr(contract, "read_headroom", lambda **kw: Headroom(
+        cpu_psi=99.0, mem_psi_some_avg60=0.0, idle_cores=4.0, online_cpus=4,
         mem_available=8 * 2**30, mem_total=16 * 2**30, unit_memory_max=None))
     v = json.loads(run_cli_out("validate", "--json", "--instance", "AC0G-B4"))
     assert seen and v["capacity"]["admitted"] == []
@@ -247,3 +247,34 @@ def test_bad_applied_state_gives_null_and_a_warning(tmp_etc, configured, run_cli
     monkeypatch.setattr(ht, "read_applied_state", boom)
     rc, out, err = run_cli_full("inventory", "--json", "--instance", "AC0G-B4")
     assert rc == 0 and json.loads(out)["instances"][0]["timing_authority_applied"] is None
+
+
+def test_capacity_reports_what_a_running_daemon_admitted(tmp_etc, configured, run_cli_out,
+                                                         monkeypatch):
+    """Beside a running daemon a fresh guess counts its channels twice."""
+    import chirp_recorder.contract as contract
+    _point_output(tmp_etc)
+    d = _daemon_with_workers(tmp_etc, ["t6"])
+    waiting = d.cfg.channels[1].name
+    d._refused = {waiting: "cpu pressure 42.0 %"}
+    d._write_applied_state()
+    monkeypatch.setattr(contract, "read_headroom", lambda **kw: pytest.fail("guessed"))
+    v = json.loads(run_cli_out("validate", "--json", "--instance", "AC0G-B4"))
+    assert v["capacity"]["admitted"] == [d.cfg.channels[0].name]
+    assert v["capacity"]["refused"] == [[waiting, "cpu pressure 42.0 %"]]
+
+
+def test_capacity_seconds_asks_for_a_fresh_look(tmp_etc, configured, run_cli_out, monkeypatch):
+    import chirp_recorder.contract as contract
+    from chirp_recorder.core.capacity import Headroom
+    _point_output(tmp_etc)
+    _daemon_with_workers(tmp_etc, ["t6", "t6"])._write_applied_state()
+    seen = []
+
+    def head(**kw):
+        seen.append(kw)
+        return Headroom(8, 0.0, 0.0, 0.0, 16 << 30, 8 << 30, None)
+    monkeypatch.setattr(contract, "read_headroom", head)
+    v = json.loads(run_cli_out("validate", "--json", "--instance", "AC0G-B4",
+                               "--capacity-seconds", "60"))
+    assert seen == [{"window_s": 60.0}] and v["capacity"]["admitted"] == []

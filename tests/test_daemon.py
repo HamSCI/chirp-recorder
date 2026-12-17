@@ -18,7 +18,7 @@ from chirp_recorder.core.source import Interval, StatusPair
 from chirp_recorder.core.daemon import ChannelWorker, Daemon, applied_state_path
 
 GiB = 1 << 30
-calm = lambda: Headroom(8, 0.5, 0.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
+calm = lambda: Headroom(8, 7.5, 0.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
 COSTS = {__version__: {64_000: (0.5, 256 << 20), 96_000: (0.7, 300 << 20)}}   # pre-flight C21
 
 TWO = """
@@ -219,7 +219,7 @@ def test_no_worker_still_reports_ready_and_says_it_waits(two_channel_cfg, fake_s
     """B4 2026-12-15: a refused start exited 1 and systemd respawned it every
     5 s.  Refusal now keeps the process up, waiting, and says so."""
     notes = []
-    hot = lambda: Headroom(8, 0.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
+    hot = lambda: Headroom(8, 7.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
     d = build(made, fake_sources, two_channel_cfg, headroom_reader=hot,
               source_factory=fake_sources.ok, notify=notes.append)
     d.start_workers()
@@ -334,7 +334,7 @@ def test_sighup_readmits_refused_and_sheds_none(two_channel_cfg, fake_sources, m
     assert {w.plan.name for w in d.workers} == {"c4463", "c13475"}
     assert d.worker("c4463") is first and first.is_alive()
     # now the machine is hot: nothing running is shed
-    d.headroom_reader = lambda: Headroom(8, 0.5, 90.0, 0.0, 16 * GiB, 12 * GiB, None)
+    d.headroom_reader = lambda: Headroom(8, 7.5, 90.0, 0.0, 16 * GiB, 12 * GiB, None)
     d.on_sighup()
     d._service_hup()
     assert len(d.workers) == 2
@@ -410,7 +410,7 @@ def test_arrivals_feed_the_phase_store(two_channel_cfg, fake_sources, made, monk
 def test_zero_admitted_waits_instead_of_exiting(two_channel_cfg, fake_sources, made, caplog,
                                                 monkeypatch):
     monkeypatch.setattr(dm.signal, "signal", lambda *a: None)   # run() off the main thread
-    hot = lambda: Headroom(8, 0.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
+    hot = lambda: Headroom(8, 7.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
     d = build(made, fake_sources, two_channel_cfg, headroom_reader=hot,
               source_factory=fake_sources.ok)
     out = []
@@ -426,7 +426,7 @@ def test_zero_admitted_waits_instead_of_exiting(two_channel_cfg, fake_sources, m
 
 def test_waiting_daemon_pets_the_watchdog(two_channel_cfg, fake_sources, made):
     notes = []
-    hot = lambda: Headroom(8, 0.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
+    hot = lambda: Headroom(8, 7.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)   # noqa: E731
     d = build(made, fake_sources, two_channel_cfg, headroom_reader=hot,
               source_factory=fake_sources.ok, notify=notes.append, clock=lambda: 0.0)
     d.start_workers()
@@ -434,8 +434,50 @@ def test_waiting_daemon_pets_the_watchdog(two_channel_cfg, fake_sources, made):
     assert "WATCHDOG=1" in notes
 
 
+def test_a_daemon_recording_nothing_rechecks_every_minute(two_channel_cfg, fake_sources, made):
+    """B4 2026-12-16: the doubling wait held the first channel off for hours."""
+    calls = []
+
+    def head():
+        calls.append(1)
+        return Headroom(8, 7.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)
+    d = build(made, fake_sources, two_channel_cfg, headroom_reader=head,
+              source_factory=fake_sources.ok, clock=lambda: 0.0)
+    d.start_workers()
+    for k in range(1, 11):
+        d.tick(now=k * dm.READMIT_FIRST_S)
+    assert len(calls) == 11
+
+
+def test_the_daemon_measures_idle_before_it_admits(two_channel_cfg, fake_sources, made,
+                                                   monkeypatch):
+    """A short reading at the start, then a window the ticks keep filled."""
+    seen = []
+
+    class Meter:
+        def sample(self):
+            seen.append("sample")
+
+        def idle_cores(self):
+            return 6.0
+
+    def head(*, idle_cores, **kw):
+        seen.append(idle_cores)
+        return calm()
+    monkeypatch.setattr(dm, "IdleMeter", Meter)
+    monkeypatch.setattr(dm, "read_headroom", head)
+    monkeypatch.setattr(dm, "FIRST_IDLE_S", 0.0)
+    d = build(made, fake_sources, two_channel_cfg, headroom_reader=None,
+              source_factory=fake_sources.ok)
+    d.start_workers()
+    assert seen == ["sample", "sample", 6.0] and len(d.workers) == 2
+    d.tick(now=1.0)
+    assert seen[-1] == "sample"
+
+
 def test_refused_channels_recheck_on_a_backoff(two_channel_cfg, fake_sources, made):
-    reader = {"h": Headroom(8, 0.5, 50.0, 0.0, 16 * GiB, 12 * GiB, None)}
+    """With one channel recording, the other waits at doubling steps."""
+    reader = {"h": Headroom(8, 1.9, 0.0, 0.0, 16 * GiB, 12 * GiB, None)}
     calls = []
 
     def head():
@@ -444,7 +486,8 @@ def test_refused_channels_recheck_on_a_backoff(two_channel_cfg, fake_sources, ma
     d = build(made, fake_sources, two_channel_cfg, headroom_reader=head,
               source_factory=fake_sources.ok, clock=lambda: 1000.0)
     d.start_workers()                         # first admission at t=1000
-    assert len(calls) == 1
+    assert len(calls) == 1 and len(d.workers) == 1
+    reader["h"] = Headroom(8, 1.4, 0.0, 0.0, 16 * GiB, 12 * GiB, None)   # no room for c13475
     d.tick(now=1000.0 + dm.READMIT_FIRST_S - 1)
     assert len(calls) == 1                    # not yet
     d.tick(now=1000.0 + dm.READMIT_FIRST_S)
@@ -458,7 +501,7 @@ def test_refused_channels_recheck_on_a_backoff(two_channel_cfg, fake_sources, ma
     for _ in range(20):                       # the step never passes the ceiling
         t += dm.READMIT_MAX_S
         d.tick(now=t)
-        if d.workers:
+        if len(d.workers) == 2:
             break
     assert {w.plan.name for w in d.workers} == {"c4463", "c13475"}
 
@@ -555,24 +598,24 @@ def test_held_intervals_are_flushed_with_a_final_decision():
 
 
 def test_readmit_does_not_count_a_running_channel_twice(two_channel_cfg, fake_sources, made):
-    """load1 already holds the running channel's work; adding its cost row on
+    """The idle time already lacks the running channel's work; adding its cost row on
     top refused the waiting channel for ever (review of 3fc6ab6, #9)."""
-    # both channels cost 0.5 cores (64 kS/s); 4 CPUs less 1 spare = 3
-    head = {"h": Headroom(4, 2.1, 0.0, 0.0, 16 * GiB, 12 * GiB, None)}
+    # both channels cost 0.5 cores (64 kS/s); 1.9 idle less 1 spare = 0.9
+    head = {"h": Headroom(4, 1.9, 0.0, 0.0, 16 * GiB, 12 * GiB, None)}
     d = build(made, fake_sources, two_channel_cfg, headroom_reader=lambda: head["h"],
               source_factory=fake_sources.ok)
-    d.start_workers()                  # 2.1 + 0.5 fits; + 0.5 more does not
+    d.start_workers()                  # 0.5 fits; + 0.5 more does not
     assert [w.plan.name for w in d.workers] == ["c4463"]
-    # the box calms; load1 2.4 includes c4463's own work
-    head["h"] = Headroom(4, 2.4, 0.0, 0.0, 16 * GiB, 12 * GiB, None)
-    d.readmit()                        # 2.4 + 0.5 fits; 2.4 + 0.5 + 0.5 did not
+    # 1.6 idle with c4463 at work
+    head["h"] = Headroom(4, 1.6, 0.0, 0.0, 16 * GiB, 12 * GiB, None)
+    d.readmit()                        # 0.5 fits; 0.5 + 0.5 would not
     assert {w.plan.name for w in d.workers} == {"c4463", "c13475"}
 
 
 def test_readmit_still_counts_running_memory_against_the_unit_cap(
         two_channel_cfg, fake_sources, made):
     cap = int(256 * 2 * 0.9) << 20              # 80 % of it holds one channel
-    head = {"h": Headroom(8, 0.5, 0.0, 0.0, 16 * GiB, 12 * GiB, cap)}
+    head = {"h": Headroom(8, 7.5, 0.0, 0.0, 16 * GiB, 12 * GiB, cap)}
     d = build(made, fake_sources, two_channel_cfg, headroom_reader=lambda: head["h"],
               source_factory=fake_sources.ok)
     d.start_workers()

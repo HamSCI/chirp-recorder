@@ -5,7 +5,8 @@ thread that labels, detects and writes its intervals.  A channel that fails
 leaves the others running; its worker restarts the source 30 s later.  The
 daemon never sheds a running channel.  A refused channel waits: admission
 re-checks it READMIT_FIRST_S after the refusal, then at doubling steps up to
-READMIT_MAX_S, and at once on SIGHUP.  A daemon that admitted nothing stays
+READMIT_MAX_S, and at once on SIGHUP.  While nothing records at all the step
+stays READMIT_FIRST_S: hours of data hang on it.  A daemon that admitted nothing stays
 up, says READY with a "waiting" status and pets the watchdog; it never exits
 into systemd's 5 s respawn loop (AC0G-B4, 2026-12-15).
 
@@ -29,7 +30,7 @@ from typing import Callable, Optional
 
 from chirp_recorder import __version__
 from chirp_recorder.config import InstanceConfig, physics_settings
-from chirp_recorder.core.capacity import admit, load_costs, read_headroom
+from chirp_recorder.core.capacity import IdleMeter, admit, load_costs, read_headroom
 from chirp_recorder.core.catalogue import load_seed
 from chirp_recorder.core.channels import ChannelPlan
 from chirp_recorder.core.detect import detect_group
@@ -50,6 +51,7 @@ TICK_S = 5.0
 STALE_FACTOR = 3.0
 READMIT_FIRST_S = 60.0
 READMIT_MAX_S = 900.0
+FIRST_IDLE_S = 5.0         # watch the CPUs this long before the first admission
 
 
 def sd_notify(message: str) -> None:
@@ -277,13 +279,16 @@ class ChannelWorker(threading.Thread):
 
 
 class Daemon:
-    def __init__(self, cfg: InstanceConfig, *, headroom_reader=read_headroom, costs=None,
+    def __init__(self, cfg: InstanceConfig, *, headroom_reader=None, costs=None,
                  source_factory=RawChannelSource, notify=sd_notify, measure: bool = False,
                  clock: Callable[[], float] = time.monotonic,
                  restart_delay_s: float = RESTART_DELAY_S,
                  sink_writers=None, env_files: Optional[list] = None):
         self.cfg = cfg
-        self.headroom_reader = headroom_reader
+        # Ticks keep the meter's minute filled; an injected reader needs none.
+        self._meter = IdleMeter() if headroom_reader is None else None
+        self.headroom_reader = headroom_reader or (
+            lambda: read_headroom(idle_cores=self._meter.idle_cores()))
         self._costs = costs
         self.source_factory = source_factory
         self.notify = notify
@@ -403,6 +408,10 @@ class Daemon:
             log.info("--measure-cost ignored: [capacity] measure is not true in the instance file")
         if self.measure:
             log.warning("measuring cost: admission bypassed")
+        if self._meter is not None:
+            self._meter.sample()
+            self._stop_evt.wait(FIRST_IDLE_S)
+            self._meter.sample()
         adm = self._admit(list(self.cfg.channels))
         self._admitted_estimated = adm.estimated
         for plan in adm.admitted:
@@ -445,8 +454,8 @@ class Daemon:
         if not self._refused:
             return
         running = {w.plan.name for w in self._workers}
-        # Ask for the refused channels only: load1 and MemAvailable already
-        # hold the running ones' work, so counting their cost rows again
+        # Ask for the refused channels only: the idle time and
+        # MemAvailable already lack what the running ones use, so counting their cost rows again
         # refused a waiting channel for ever.  Their memory still counts
         # against the unit's memory.max.
         adm = self._admit([p for p in self.cfg.channels if p.name in self._refused],
@@ -481,12 +490,15 @@ class Daemon:
             return
         self.readmit()
         if self._refused:
-            self._readmit_step = min(2 * self._readmit_step, READMIT_MAX_S)
+            self._readmit_step = (min(2 * self._readmit_step, READMIT_MAX_S) if self._workers
+                                  else READMIT_FIRST_S)
             self._next_readmit_at = now + self._readmit_step
         else:
             self._next_readmit_at = None
 
     def tick(self, now: float) -> None:
+        if self._meter is not None:
+            self._meter.sample()
         self._readmit_due(now)
         # A daemon waiting on admission is healthy: it pets the watchdog too.
         if self._delivering(now) or (self._ready and not self._workers):

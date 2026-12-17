@@ -104,7 +104,7 @@ def _handle_inventory(args) -> int:
 def _handle_validate(args) -> int:
     from chirp_recorder.contract import build_validate
     _setup_logging(False)
-    payload = build_validate(_keys(args), _etc(args))
+    payload = build_validate(_keys(args), _etc(args), capacity_s=args.capacity_seconds)
     print(json.dumps(payload, indent=2))
     return 0 if payload["ok"] else 1
 
@@ -413,6 +413,11 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=helptext)
         p.add_argument("--json", action="store_true", help="Emit JSON (always)")
         p.add_argument("--instance")
+        if name == "validate":
+            p.add_argument("--capacity-seconds", type=float, metavar="N",
+                           help="Watch the CPUs N seconds and judge capacity afresh "
+                                "(60 covers the minute's bursts); default: what the "
+                                "running daemon admitted, else a 2 s look")
 
     p = sub.add_parser("status", help="What each instance is doing")
     p.add_argument("--json", action="store_true")

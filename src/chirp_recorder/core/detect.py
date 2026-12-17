@@ -211,7 +211,7 @@ def _derotated_profile(sweeps, wf, fs, dop_hz):
     return acc / m
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=64)      # whole sweeps (2 MB at 128 kS/s), shared within one interval only
 def _template(wf, fs, tau_s):
     """One noiseless gated sweep at tau_s and its plain profile's peak power."""
     g = gated(wf, fs, tau_s)
@@ -290,7 +290,6 @@ def _amplitudes(profile, comps, wf, fs) -> list:
     return [float(a) for a in np.linalg.lstsq(A, sig, rcond=None)[0]]
 
 
-@lru_cache(maxsize=256)
 def _template_response(wf, fs, tau_s):
     g, peak = _template(wf, fs, tau_s)
     r = matched_profile(g[None, :], wf, fs) / peak

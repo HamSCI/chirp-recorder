@@ -7,21 +7,28 @@
 # measured_on = ""     # station that took the measurement
 # measured_at = ""     # UTC date of the measurement
 
-# Task 23, 2026-11-29: 30 min per run after a 3 min settle, on AC0G-B4 (VM,
-# 14 vCPU) and SIGMA (bare metal, 16 CPU).  Per channel, from the 2-channel
-# runs: B4 1.90 cores guest-side, 2.00 scaled by the Proxmox host's VM CPU
-# over the guest's (9.82 / 9.33); SIGMA 1.86.  Peak memory 1577 and 1612 MiB.
-# One channel alone costs more (1.2-1.6 cores, 1.1 GiB): part of the cost is
-# fixed.  Four channels: 2.24 and 2.89 cores, 1985 and 2185 MiB.
-# 192 kS/s, re-measured on SIGMA 2026-12-13 under MemoryMax 4G (the 11-29 runs
-# restarted under memory pressure): 1 channel 2.03 cores, 3094 MiB peak; 2
-# channels 1.89 cores (0.94 per channel), 3758 MiB peak; no restarts.  Row from
-# the 2-channel run, as the 64 kS/s row: 0.94 cores, 3758 / 2 = 1879 MiB.
+# 2026-12-16, after the FFTW work (v3.98) and the small replica caches (v3.99).
+# cores: the 4.4505 MHz channel at 128 kS/s on v3.98, unit CPU over 7.8 h on
+# AC0G-B4 (0.31) and 16 h on SIGMA (0.44).  26.251 MHz cost 0.65-0.75 of that
+# beside it on the devbox.
+# mem_mib: on the devbox, with SIGMA's two channels and synthetic sweeps at
+# 128 kS/s, the detector peaked at 764 MiB for both (1965 MiB before the caches
+# shrank).  Interval buffers add about 190 MiB a channel and Python 50 MiB:
+# about 600 a channel, entered as 700.  To confirm on B4 and SIGMA at v3.99.
+# Before: 806 MiB at 64 kS/s (2026-11-29).  The 192 kS/s row still holds the
+# 2026-12-13 measurement on SIGMA (2 channels: 1.89 cores, 3758 MiB peak), so
+# it overstates today's cost; no station uses that rate.
 [versions."0.1.0".rates."64000"]
-cores = 1.0
-mem_mib = 806
-measured_on = "AC0G-B4, SIGMA"
-measured_at = "2026-11-29"
+cores = 0.45
+mem_mib = 700
+measured_on = "AC0G-B4, SIGMA, devbox"
+measured_at = "2026-12-16"
+
+[versions."0.1.0".rates."128000"]
+cores = 0.45
+mem_mib = 700
+measured_on = "AC0G-B4, SIGMA, devbox"
+measured_at = "2026-12-16"
 
 [versions."0.1.0".rates."192000"]
 cores = 0.94
