@@ -53,6 +53,13 @@ CENTRE_HZ = 4.463e6
 PERIOD_NS = 10**9
 TOL_NS = 2_000            # the golden tolerance, both checks
 README = "tests/golden/README.md"
+# The night of captures was lost on 2026-12-24 (README, "Lost").  With no
+# CHIRP_GOLDEN_DIR and no default folder, these tests skip and say why.  A
+# CHIRP_GOLDEN_DIR that names a missing folder still fails.
+CAPTURES_LOST = "CHIRP_GOLDEN_DIR" not in os.environ and not GOLDEN.exists()
+LOST_REASON = ("golden captures lost 2026-12-24; take a new capture night "
+               "(tests/golden/README.md) or set CHIRP_GOLDEN_DIR")
+pytestmark = pytest.mark.skipif(CAPTURES_LOST, reason=LOST_REASON)
 _PAT = re.compile(r"saved (\S+) (\d+) samples fs=(\d+) f=(\d+) t0=(\S+) .*labels=(\{.*\})")
 
 

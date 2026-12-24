@@ -219,6 +219,11 @@ def test_settings_without_a_position_are_refused(tmp_path, plan_and_txs, physics
         _stop(plan_and_txs, {k: v for k, v in s.items() if k != "position_source"}, tmp_path)
 
 
+@pytest.mark.skipif(
+    "CHIRP_GOLDEN_DIR" not in __import__("os").environ
+    and not Path("/home/mjh/hamsci/tasks/chirp-registry/golden").exists(),
+    reason="golden captures lost 2026-12-24; take a new capture night "
+           "(tests/golden/README.md) or set CHIRP_GOLDEN_DIR")
 def test_an_offset_read_off_the_rows_aims_physics_on_a_golden_capture(
         tmp_path, plan_and_txs, physics_settings, split_into_intervals):
     """Real data: one K3LR capture (Task 17).  The rows path measures the

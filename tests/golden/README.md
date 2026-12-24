@@ -2,7 +2,16 @@
 
 `tests/test_golden.py` and `test_parity_on_a_golden_capture` in
 `tests/test_physics_parity.py` read real captures that stay outside this
-repository. They fail, and never skip, when the captures are absent.
+repository. A `CHIRP_GOLDEN_DIR` that names a missing folder fails them.
+
+## Lost
+
+The night of captures below was deleted from the devbox on 2026-12-24, and
+no copy survives. Until a new night is taken, the tests skip when
+`CHIRP_GOLDEN_DIR` is unset and the default folder is absent, and the skip
+says why. Take a new night at K3LR and W2NAF the way the folder's own
+README describes, then put it back at the default path or name it in
+`CHIRP_GOLDEN_DIR`.
 
 ## Where they live
 
