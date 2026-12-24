@@ -221,3 +221,35 @@ def test_a_crowded_interval_costs_its_square_not_its_fourth_power(monkeypatch):
     a, b = ([rng.randrange(1_000_000_000) for _ in range(40)] for _ in "ab")
     assert not A._slipped(a, b, 1_000_000_000)      # no shift ends the search early
     assert calls[0] <= 4 * 40 * 40
+
+
+def dechirped(name, *, seed, start=2.04, keep=0.85, noise_ns=3_000):
+    """radiod's dechirp: the interval opens part way into a second, and each
+    arrival row carries the UTC second its echo arrived in (rows.py), so one
+    interval's arrivals carry two seconds (AC0G-B4, 2026-12-23)."""
+    rng = random.Random(seed)
+    out = []
+    for i in range(N):
+        eng = {"t_level": "T6", "channel": "4.4505MHz", "dechirped_by": "radiod"}
+        base = dict(reporter_id=name, duration_s=30.0, engineering=eng,
+                    centre_hz=4450500.0, rate_hz_per_s=-25733.913)
+        out.append({"table": "capture", **base, "time": stamp(i, start)})
+        for d in PATHS:
+            if rng.random() < keep:
+                second = math.floor(start) + (1 if d < 60_000_000 else 0)
+                out.append({"table": "arrival", **base, "time": stamp(i, second),
+                            "group_key": G, "level_db": 30.0,
+                            "delay_ns": int(d + rng.gauss(0, noise_ns)) % 10**9})
+    return out
+
+
+def test_a_dechirped_interval_whose_rows_carry_two_seconds_is_one_interval():
+    v = health(dechirped("A", seed=1), since_iso=SINCE, until_iso=UNTIL)
+    assert gate(v, "self_repeat").passed, v.rows
+    assert v.status == "pass", v.rows
+
+
+def test_a_dechirped_receiver_agrees_with_a_raw_neighbour():
+    v = agree(dechirped("A", seed=1), station("B", seed=2), since_iso=SINCE, until_iso=UNTIL)
+    assert v.status == "pass", v.rows
+    assert abs(gate(v, "offset_us").value) < 1

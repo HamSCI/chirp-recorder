@@ -1,8 +1,8 @@
 # Letting radiod remove the sweep
 
 > **Audience:** operators who choose a channel's mode, and developers
-> **Status:** built; not yet run on a station
-> **Verified against:** chirp-recorder v399-counter-lint on 2026-12-17 — unit tests with a model of radiod
+> **Status:** running on AC0G-B4's 4.4505 MHz channel since 2026-12-21
+> **Verified against:** AC0G-B4 (dechirped) against AC0G-SIGMA (raw, same site), 2026-12-23, with `chirp-recorder agree`
 > **Canonical for:** how a channel with `dechirp = true` works, and what it cannot hear
 
 ## What it does
@@ -48,6 +48,27 @@ Raw IQ stays the default.
 - **It keeps no raw IQ**, so the physics stopgap cannot run on it.
 - A fast sweep needs a narrow window.  At 26.25 MHz each millisecond takes 400 Hz: a 40 ms window
   needs 48,000 samples a second.
+
+## How it compares with a raw channel
+
+On 2026-12-23 AC0G-B4 dechirped 4.4505 MHz while AC0G-SIGMA, at the same site, recorded the
+same channel raw.  `chirp-recorder agree` judged the day in two halves:
+
+| | first half | second half |
+|---|---|---|
+| verdict | pass | pass |
+| arrivals found again one interval later (the lower of the two receivers) | 72 % | 72 % |
+| median offset, B4 to SIGMA | 0.05 µs | 0.43 µs |
+| intervals where every arrival shifted together | 0 | 0 |
+
+B4 reported 20,503 arrivals that day, SIGMA 15,827.
+
+One trap, now handled.  An arrival row carries the UTC second its echo arrived in.  A raw
+interval opens on a second, so all its arrivals carry that second.  A dechirped interval opens
+part way into one (2.04 s on B4), so its later echoes carry the next second.  `agree` once
+grouped arrivals by that second, saw each dechirped interval as two, and failed B4 for not
+repeating itself.  It now places each arrival in its capture interval.  Anything else that
+groups arrival rows by second must do the same.
 
 ## How a delay gets its time
 

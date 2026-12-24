@@ -106,12 +106,46 @@ def _health_rows(rows, since_iso: str, until_iso: str, channels=()) -> list:
             VerdictRow("t6_share", t6, MIN_T6_SHARE, True, t6 >= MIN_T6_SHARE)]
 
 
+def _channel(row: dict):
+    return _eng(row).get("channel") or row.get("centre_hz")
+
+
+def _interval_starts(rows) -> dict:
+    """{channel: sorted capture start times, s}."""
+    out: dict = defaultdict(list)
+    for r in _captures(rows):
+        out[_channel(r)].append(_t(r["time"]))
+    for v in out.values():
+        v.sort()
+    return out
+
+
+def _interval_of(starts: list, t: float, length: float) -> float:
+    """The start of the capture interval an arrival row stamped ``t`` belongs to.
+
+    An arrival row carries the UTC second its echo arrived in (rows.py), not
+    its interval's start.  A raw interval opens on a second, so its arrivals
+    all carry that second.  A dechirped one opens part way into a second, and
+    its later echoes carry the next (AC0G-B4, 2026-12-23: 2.04 s in, rows
+    stamped :02 and :03).  So an arrival belongs to the last interval that
+    opened at most one second after its stamp.  With no capture to place it,
+    its own stamp stands."""
+    i = bisect.bisect_right(starts, t + 1.0) - 1
+    if i >= 0 and t - starts[i] < length:
+        return starts[i]
+    return t
+
+
 def _by_time(rows) -> dict:
-    """{group_key: [(time s, [delay_ns, ...])]}, T6 arrivals only, in order."""
+    """{group_key: [(interval start s, [delay_ns, ...])]}, T6 arrivals only,
+    in order.  Arrivals group by their capture interval, not by the second
+    each row carries (_interval_of)."""
+    starts, length = _interval_starts(rows), _length(rows)
     d: dict = defaultdict(lambda: defaultdict(list))
     for r in rows:
         if r.get("table") == "arrival" and _is_t6(r):
-            d[r["group_key"]][_t(r["time"])].append(int(r["delay_ns"]))
+            t = _interval_of(starts.get(_channel(r), []), _t(r["time"]), length)
+            d[r["group_key"]][t].append(int(r["delay_ns"]))
     return {g: sorted(v.items()) for g, v in d.items()}
 
 
