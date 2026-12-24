@@ -102,6 +102,13 @@ class FakeSources:
     def ok(self, plan, *, interval_s):
         return self._src(plan, 5, False)
 
+    def discarding(self, plan, *, interval_s):
+        """A live source that discards every interval (SIGMA 2026-12-22:
+        radiod's FFT ran late, each interval straddled a counter-map break)."""
+        src = self._src(plan, 0, False)
+        src.stats = {"discarded": 0}
+        return src
+
     def silent(self, plan, *, interval_s):
         return self._src(plan, 0, False)
 
@@ -203,6 +210,47 @@ def test_watchdog_pets_when_a_worker_delivers(two_channel_cfg, fake_sources, mad
     assert "WATCHDOG=1" in notes
     notes.clear()
     d.tick(now=fake_sources.now + 3 * 30 + 1)       # delivery now older than 3 x interval_s
+    assert "WATCHDOG=1" not in notes
+
+
+def test_watchdog_pets_while_a_live_source_discards_every_interval(
+        two_channel_cfg, fake_sources, made, caplog):
+    """SIGMA 2026-12-22: radiod's FFT ran late for minutes, every interval was
+    discarded, nothing was delivered, and systemd killed a working process.
+    A source that keeps accounting for its intervals is alive."""
+    notes = []
+    d = build(made, fake_sources, two_channel_cfg, source_factory=fake_sources.discarding,
+              notify=notes.append)
+    d.start_workers()
+    end = time.monotonic() + 5
+    while not all(w._source is not None for w in d.workers) and time.monotonic() < end:
+        time.sleep(0.01)
+    t = 1000.0
+    for step in range(10):                  # 5 minutes of 30 s ticks, no delivery
+        for w in d.workers:
+            w._source.stats["discarded"] += 1
+        d.tick(now=t + 30 * step)
+    assert notes.count("WATCHDOG=1") == 10
+    assert any(n.startswith("STATUS=") and "discard" in n for n in notes)
+    assert sum("discard" in r.getMessage() and r.levelno == logging.WARNING
+               for r in caplog.records) == 1        # one line per drought, not per tick
+
+
+def test_watchdog_starves_once_discards_stop_too(two_channel_cfg, fake_sources, made):
+    """No delivery and no discards past 3 x interval_s: the process is stuck."""
+    notes = []
+    d = build(made, fake_sources, two_channel_cfg, source_factory=fake_sources.discarding,
+              notify=notes.append)
+    d.start_workers()
+    end = time.monotonic() + 5
+    while not all(w._source is not None for w in d.workers) and time.monotonic() < end:
+        time.sleep(0.01)
+    for w in d.workers:
+        w._source.stats["discarded"] += 1
+    d.tick(now=1000.0)
+    assert "WATCHDOG=1" in notes
+    notes.clear()
+    d.tick(now=1000.0 + 3 * 30 + 1)
     assert "WATCHDOG=1" not in notes
 
 

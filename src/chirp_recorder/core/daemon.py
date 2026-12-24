@@ -102,6 +102,8 @@ class ChannelWorker(threading.Thread):
         self._spell_logged = False
         self._lock = threading.Lock()
         self.last_interval_at: Optional[float] = None
+        self._seen_discarded = 0
+        self._discard_seen_at: Optional[float] = None
         self._stats = {"delivered": 0, "failures": 0, "restarts": 0,
                        "rows": 0, "spots": 0, "delay_basis": None, "t_level": None,
                        "handle_s": None, "handle_max_s": 0.0}
@@ -272,6 +274,20 @@ class ChannelWorker(threading.Thread):
             self._stats["t_level"] = getattr(label, "t_level", None)
         self.last_interval_at = self._clock()
 
+    def discard_seen_at(self, now: float) -> Optional[float]:
+        """When this worker's source last discarded an interval, on the
+        daemon's clock (``now`` of the tick that first saw it).
+
+        A source that discards every interval is still alive: it receives,
+        assembles and accounts for each one.  A new source starts its count
+        at zero, which is not progress."""
+        src = self._source
+        n = (getattr(src, "stats", None) or {}).get("discarded", 0) if src is not None else 0
+        if n > self._seen_discarded:
+            self._discard_seen_at = now
+        self._seen_discarded = n
+        return self._discard_seen_at
+
     def _physics(self, iv, label) -> list:
         """The interval's physics spots ([] without physics or on failure)."""
         if self.physics is None:
@@ -314,6 +330,7 @@ class Daemon:
         self._writer: Optional[RowWriter] = None
         self._seed = None
         self._ready = False
+        self._drought = False
         self._last_state_at: Optional[float] = None
         self._stop_evt = threading.Event()
         self._hup = threading.Event()
@@ -486,12 +503,33 @@ class Daemon:
     # --- watchdog and applied state ----------------------------------------
 
     def _delivering(self, now: float) -> bool:
+        """Alive: some worker delivered an interval, or its source discarded
+        one, within STALE_FACTOR x interval_s.
+
+        Discards count because a restart cannot cure what causes them: on
+        SIGMA, 2026-12-22, radiod's FFT ran late for minutes, every interval
+        straddled a counter-map break, and the watchdog killed a working
+        process three times.  A spell with discards and no delivery is a
+        drought: one warning and a STATUS= line say so."""
         limit = STALE_FACTOR * self.cfg.interval_s
+        # Every tick reads the counts, so old discards never look fresh.
+        seen = [w.discard_seen_at(now) for w in self._workers]
+        discards = any(t is not None and now - t <= limit for t in seen)
         for w in self._workers:
             t = w.last_interval_at
             if t is not None and now - t <= limit:
+                if self._drought:
+                    self._drought = False
+                    log.info("intervals delivered again")
+                    self.notify("STATUS=delivering intervals")
                 return True
-        return False
+        if discards and not self._drought:
+            self._drought = True
+            log.warning("no interval delivered for %.0f s: the sources discard every one "
+                        "(see their counter-map lines); radiod may be falling behind",
+                        limit)
+            self.notify("STATUS=receiving, but every interval is discarded")
+        return discards
 
     def _readmit_due(self, now: float) -> None:
         if not self._refused or self._next_readmit_at is None or now < self._next_readmit_at:
