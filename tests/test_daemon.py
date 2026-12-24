@@ -106,7 +106,7 @@ class FakeSources:
         """A live source that discards every interval (SIGMA 2026-12-22:
         radiod's FFT ran late, each interval straddled a counter-map break)."""
         src = self._src(plan, 0, False)
-        src.stats = {"discarded": 0}
+        src.stats = {"discarded": 0, "queue_full": 0}
         return src
 
     def silent(self, plan, *, interval_s):
@@ -251,6 +251,24 @@ def test_watchdog_starves_once_discards_stop_too(two_channel_cfg, fake_sources, 
     assert "WATCHDOG=1" in notes
     notes.clear()
     d.tick(now=1000.0 + 3 * 30 + 1)
+    assert "WATCHDOG=1" not in notes
+
+
+def test_discards_from_a_full_queue_do_not_pet_the_watchdog(two_channel_cfg, fake_sources, made):
+    """A stuck worker lets its queue fill; the source then drops each interval
+    and counts it as discarded and as queue_full.  That is not liveness."""
+    notes = []
+    d = build(made, fake_sources, two_channel_cfg, source_factory=fake_sources.discarding,
+              notify=notes.append)
+    d.start_workers()
+    end = time.monotonic() + 5
+    while not all(w._source is not None for w in d.workers) and time.monotonic() < end:
+        time.sleep(0.01)
+    for step in range(5):
+        for w in d.workers:
+            w._source.stats["discarded"] += 1
+            w._source.stats["queue_full"] += 1
+        d.tick(now=1000.0 + 30 * step)
     assert "WATCHDOG=1" not in notes
 
 

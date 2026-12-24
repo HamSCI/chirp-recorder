@@ -280,9 +280,12 @@ class ChannelWorker(threading.Thread):
 
         A source that discards every interval is still alive: it receives,
         assembles and accounts for each one.  A new source starts its count
-        at zero, which is not progress."""
+        at zero, which is not progress.  An interval dropped because this
+        worker's queue is full counts as discarded and as queue_full; that
+        means the worker is stuck, so it never counts here."""
         src = self._source
-        n = (getattr(src, "stats", None) or {}).get("discarded", 0) if src is not None else 0
+        st = (getattr(src, "stats", None) or {}) if src is not None else {}
+        n = st.get("discarded", 0) - st.get("queue_full", 0)
         if n > self._seen_discarded:
             self._discard_seen_at = now
         self._seen_discarded = n
