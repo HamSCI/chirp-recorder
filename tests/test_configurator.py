@@ -120,15 +120,19 @@ def test_max_channels_caps_the_pick(tmp_etc, run_cli, monkeypatch):
     assert cfg.channels[0].status == "b4-status.local"
 
 
-def test_from_codar_carries_channels_exactly(tmp_etc, run_cli, codar_kfs_file):
+def test_from_codar_plans_its_own_channels(tmp_etc, run_cli, codar_kfs_file):
+    """codar-sounder's layout (one channel per block, one rate) does not carry:
+    chirp-recorder's planner puts the four 4.45-4.46 MHz sweeps in one channel."""
     assert run_cli(*INIT, "--instance", "KFS-MAIN", "--reporter-id", "KFS/MAIN",
                    "--radiod-status", "kfs-omni-status.local",
                    "--from-codar", str(codar_kfs_file)) == 0
     cfg = load_instance("KFS-MAIN", tmp_etc)
-    assert [c.centre_hz for c in cfg.channels] == CODAR_KFS_CENTRES
-    assert [c.status for c in cfg.channels] == ["kfs-omni-status.local"] * 2
-    assert [c.sample_rate_hz for c in cfg.channels] == [64000, 64000]
-    assert [t for g in cfg.channels[0].groups for t in g.tx_ids] == ["ASSA", "CEDR", "LISL"]
+    assert len(cfg.channels) == 1
+    ch = cfg.channels[0]
+    assert ch.status == "kfs-omni-status.local"
+    assert ch.sample_rate_hz == 64000
+    assert ch.centre_hz == (4_450_500 - 25734 / 2 + 4_463_000 + 25734 / 2) / 2
+    assert sorted(t for g in ch.groups for t in g.tx_ids) == ["ASSA", "CEDR", "LISL", "OBSP"]
     for k in ("coherent_seconds", "range_min_km", "range_max_km",
               "max_peaks_per_cpi", "clutter_window"):
         assert cfg.raw["physics"][k] == CODAR_KFS_PROCESSING[k]
@@ -186,24 +190,52 @@ def test_from_codar_ignores_a_placeholder_position(tmp_path, tmp_etc, run_cli,
     assert "grid centre" in out
 
 
-def test_from_codar_refuses_a_block_the_channel_cannot_hear(tmp_etc, run_cli_full,
-                                                            codar_kfs_file):
-    # ACI1 sweeps near 13.475 MHz: a channel tuned to 4.4505 MHz cannot hear it.
+def test_from_codar_gives_a_distant_transmitter_its_own_channel(tmp_etc, run_cli_full,
+                                                               codar_kfs_file):
+    # ACI1 sweeps near 13.475 MHz inside the 4450 kHz block: codar-sounder's
+    # block cannot hear it, chirp-recorder's planner gives it a channel of its own.
     codar_kfs_file.write_text(codar_kfs_file.read_text().replace(
         "[processing]", """[[radiod.transmitter]]
 id             = "ACI1"
-center_freq_hz = 4450500
+center_freq_hz = 13475000
 sweep_rate_hz_per_s = 95583.106
 sweep_bw_hz    = 47792
 sweep_repetition_hz = 2
 tx_lat_deg     = 34.0158
 tx_lon_deg     = -119.359333
 
-[processing]""").replace("center_freq_hz = 4450500", "center_freq_hz = 13475000"))
+[processing]"""))
     rc, _, err = run_cli_full(*INIT, "--instance", "KFS-MAIN", "--reporter-id", "KFS/MAIN",
                               "--from-codar", str(codar_kfs_file))
-    assert rc != 0 and "codar-4450khz" in err and "ACI1" in err
-    assert not (tmp_etc / "KFS-MAIN.toml").exists()
+    assert rc == 0, err
+    chans = load_instance("KFS-MAIN", tmp_etc).channels
+    assert len(chans) == 2
+    assert [t for g in chans[1].groups for t in g.tx_ids] == ["ACI1"]
+
+
+def test_from_codar_widens_a_channel_for_a_wide_sweep(tmp_etc, run_cli_full, codar_kfs_file):
+    """AI6VN's 16.15 MHz block: MONT sweeps 51,468 Hz, more than 0.8 of
+    codar-sounder's 64 kHz.  The planner picks 96 kHz instead of refusing."""
+    codar_kfs_file.write_text(codar_kfs_file.read_text().replace(
+        "[processing]", """[[radiod]]
+status       = "kfs-omni-status.local"
+channel_name = "codar-16150khz"
+
+[[radiod.transmitter]]
+id                  = "MONT"
+center_freq_hz      = 16150000
+sweep_rate_hz_per_s = -102935.654
+sweep_bw_hz         = 51468
+sweep_repetition_hz = 2
+tx_lat_deg          = 37.533717
+tx_lon_deg          = -122.519217
+
+[processing]"""))
+    rc, _, err = run_cli_full(*INIT, "--instance", "KFS-MAIN", "--reporter-id", "KFS/MAIN",
+                              "--from-codar", str(codar_kfs_file))
+    assert rc == 0, err
+    wide = [c for c in load_instance("KFS-MAIN", tmp_etc).channels if c.centre_hz == 16_150_000]
+    assert len(wide) == 1 and wide[0].sample_rate_hz == 96000
 
 
 def test_from_codar_refuses_an_unknown_transmitter_naming_the_block(tmp_etc, run_cli_full,
@@ -299,11 +331,3 @@ def test_from_codar_warns_when_radiod_status_is_ignored(tmp_etc, run_cli_full, c
                               "--from-codar", str(codar_kfs_file))
     assert rc == 0 and "ignored" in err
     assert load_instance("KFS-MAIN", tmp_etc).channels[0].status == "kfs-omni-status.local"
-
-
-def test_from_codar_block_centre_key_beats_first_transmitter(tmp_etc, run_cli, codar_kfs_file):
-    codar_kfs_file.write_text(codar_kfs_file.read_text().replace(
-        'channel_name = "codar-4463khz"', 'channel_name = "codar-4463khz"\ncenter_freq_hz = 4463500'))
-    assert run_cli(*INIT, "--instance", "KFS-MAIN", "--reporter-id", "KFS/MAIN",
-                   "--from-codar", str(codar_kfs_file)) == 0
-    assert load_instance("KFS-MAIN", tmp_etc).channels[0].centre_hz == 4_463_500.0

@@ -11,12 +11,15 @@ STATION_LON in the environment, else coordination.env, else coordination.toml
 and the output says so.  With neither, init refuses.  Output never prints a
 coordinate.
 
---from-codar converts a codar-sounder per-instance file: one [[channel]] per
-[[radiod]] block, its [processing] physics keys, and its station position.  It
+--from-codar converts a codar-sounder per-instance file: its transmitters (each
+block's radiod kept), its [processing] physics keys, and its station position.
+chirp-recorder plans the channels itself (form_channels); codar-sounder's one
+channel per block at one sample rate does not carry.  It
 skips the picker so a side-by-side night compares like with like.
 """
 from __future__ import annotations
 
+import dataclasses
 import grp
 import logging
 import math
@@ -32,7 +35,7 @@ from chirp_recorder._reporter_id import display, to_key, to_storage
 from chirp_recorder.config import (DEFAULT_ETC, PHYSICS_DEFAULTS, ConfigError,
                                    grid_centre, load_instance)
 from chirp_recorder.core.catalogue import load_seed
-from chirp_recorder.core.channels import SAMPLE_RATES_HZ, ChannelPlan, channel_errors, groups_for
+from chirp_recorder.core.channels import ChannelPlan, channel_errors, form_channels
 from chirp_recorder.core.picker import VendoredMenu
 
 try:
@@ -48,7 +51,6 @@ log = logging.getLogger(__name__)
 _REPO = Path(__file__).resolve().parent.parent.parent
 _WIZARD_PATH = _REPO / "scripts" / "config-wizard.sh"
 CODAR_PHYSICS_KEYS = tuple(k for k in PHYSICS_DEFAULTS if k != "enabled")
-CODAR_DEFAULT_RATE_HZ = 64000      # codar-sounder's own default
 
 
 class Refused(Exception):
@@ -228,33 +230,26 @@ def read_codar(path: Path) -> dict:
 
 
 def _codar_channels(doc: dict, seed: dict) -> list[dict]:
-    """One [[channel]] per [[radiod]] block, carried exactly.  Refuses a block
-    whose transmitters its channel cannot hear, naming the block."""
+    """chirp-recorder's own channel plan for the transmitters of every
+    [[radiod]] block.  codar-sounder's layout (one channel per block, all at
+    one sample rate) does not carry: a chirp-recorder channel hears only part
+    of its rate, so form_channels sizes each channel for the sweeps it holds.
+    Refuses a block with no status or an unknown transmitter, naming it."""
     blocks = doc.get("radiod") or []
     if isinstance(blocks, dict):
         blocks = [blocks]
     if not blocks:
         raise Refused("--from-codar: the file has no [[radiod]] block")
-    rate = (doc.get("processing") or {}).get("sample_rate_hz", CODAR_DEFAULT_RATE_HZ)
-    if rate not in SAMPLE_RATES_HZ:
-        raise Refused(f"--from-codar: [processing] sample_rate_hz = {rate!r} must be "
-                      f"one of {SAMPLE_RATES_HZ}")
-    out: list[dict] = []
-    used: set[str] = set()
+    by_status: dict[str, list[str]] = {}
     for i, b in enumerate(blocks):
         label = b.get("channel_name") or f"#{i + 1}"
         txs = b.get("transmitter") or []
         txs = [txs] if isinstance(txs, dict) else list(txs)
         ids = [str(t.get("id", "")) for t in txs]
         status = str(b.get("status") or "")
-        centre = b.get("center_freq_hz")      # codar-sounder's schema has no such key today
-        if centre is None:
-            centre = next((t["center_freq_hz"] for t in txs if "center_freq_hz" in t), None)
-            log.info("--from-codar: block %s has no centre of its own; using its first "
-                     "transmitter's center_freq_hz", label)
-        if not ids or centre is None or not status:
-            raise Refused(f"--from-codar: [[radiod]] block {label} needs a status, "
-                          "a transmitter and its center_freq_hz")
+        if not ids or not status:
+            raise Refused(f"--from-codar: [[radiod]] block {label} needs a status "
+                          "and a transmitter")
         missing = [t for t in ids if t not in seed]
         if missing:
             raise Refused(f"--from-codar: [[radiod]] block {label}: transmitter(s) "
@@ -268,17 +263,21 @@ def _codar_channels(doc: dict, seed: dict) -> list[dict]:
                       "counts it with the opposite sign and no UTC reference.  Re-derive "
                       "it from chirp-recorder's own rows: (delay_ns - path delay) * "
                       "sample_rate_hz / 1e9, mod one period.", file=sys.stderr)
-        name = f"{float(centre) / 1e6:.4f}MHz"
-        while name in used:
-            name += "b"
-        used.add(name)
-        plan = ChannelPlan(name, status, float(centre), int(rate),
-                           groups_for([seed[t] for t in ids]))
-        errs = channel_errors(plan, seed)
-        if errs:
-            raise Refused(f"--from-codar: [[radiod]] block {label} cannot be recorded: "
-                          + "; ".join(errs))
-        out.append(_channel_block(plan))
+        seen = by_status.setdefault(status, [])
+        seen.extend(t for t in ids if t not in seen)
+    out: list[dict] = []
+    used: set[str] = set()
+    for status, ids in by_status.items():
+        for plan in form_channels([seed[t] for t in ids], status):
+            errs = channel_errors(plan, seed)
+            if errs:
+                raise Refused(f"--from-codar: channel {plan.name} cannot be recorded: "
+                              + "; ".join(errs))
+            name = plan.name
+            while name in used:
+                name += "b"
+            used.add(name)
+            out.append(_channel_block(dataclasses.replace(plan, name=name)))
     return out
 
 
