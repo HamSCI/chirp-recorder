@@ -501,13 +501,18 @@ def test_codar_rows_read_from_daily_jsonl(tmp_path):
                                      until_iso="2026-11-20T00:00:00Z")) == 3
 
 
-def test_codar_rows_read_what_codar_sounders_emitter_writes(tmp_path):
+def test_codar_rows_read_what_codar_sounders_emitter_writes(tmp_path, monkeypatch):
     """The fixture comes from codar-sounder's own Emitter (its _keep_arrivals),
     so the reader meets the real file name and row format."""
     import numpy as np
-    from datetime import datetime, timezone
+    from datetime import date, datetime, timezone
+    from codar_sounder.core import sigmondb as sdb
     from codar_sounder.core.dechirp import dechirp
     from codar_sounder.core.sigmondb import Emitter
+    # The Emitter prunes arrival files 30 days older than the host's date:
+    # hold that date at the row's, or from 2026-12-19 it prunes the file it
+    # has just written (codar-sounder's own test does the same, 2ce458e).
+    monkeypatch.setattr(sdb, "_host_today", lambda: date(2026, 11, 19), raising=False)
     from hamsci_dsp.chirp.waveform import Waveform, gated
     from chirp_recorder.core.compare import read_codar_jsonl_rows
 
