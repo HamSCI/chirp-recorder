@@ -108,3 +108,22 @@ def test_fftw_runtime_declared_and_installed():
     assert "libfftw3-single3" in {x["name"] for x in d["deps"]["apt"]}
     sh = (ROOT / "scripts/install.sh").read_text()
     assert "libfftw3f.so.3" in sh and "apt-get install" in sh and "libfftw3-single3" in sh
+
+
+def test_build_steps_use_uv_so_the_sibling_sources_resolve():
+    # pyproject's [tool.uv.sources] names ka9q-python, hamsci-dsp, hs-uploader and
+    # codar-sounder as editable sibling paths, and only uv reads that table.  pip on a
+    # fresh venv looked hs-uploader up on PyPI and failed (Firebat, 2026-12-25), and
+    # `python3 -m venv` over a 3.11 venv on a 3.13 host left it half one, half the other.
+    d = tomllib.loads((ROOT / "deploy.toml").read_text())
+    steps = d["build"]["steps"]
+    text = "\n".join(steps)
+    assert "pip install -e /opt/git/sigmond/chirp-recorder" not in text
+    assert "python3 -m venv" not in text
+    assert "--python 3.11" in text and "UV_PYTHON_INSTALL_DIR=/opt/uv/python" in text
+    sync = [s for s in steps if "uv sync" in s]
+    assert len(sync) == 1
+    for want in ("UV_PROJECT_ENVIRONMENT=/opt/git/sigmond/chirp-recorder/venv",
+                 "--project /opt/git/sigmond/chirp-recorder", "--frozen", "--no-dev"):
+        assert want in sync[0], want
+    assert d["build"]["produces"] == ["/opt/git/sigmond/chirp-recorder/venv/bin/chirp-recorder"]
