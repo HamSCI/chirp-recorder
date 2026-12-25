@@ -24,11 +24,18 @@ start_priority = 200
 init = ["/usr/local/bin/chirp-recorder", "config", "init"]
 edit = ["/usr/local/bin/chirp-recorder", "config", "edit"]
 
+# The same three steps as scripts/install.sh, through uv.  pyproject's
+# [tool.uv.sources] names ka9q-python, hamsci-dsp, hs-uploader and codar-sounder
+# as editable sibling checkouts, and only uv reads that table: pip on a fresh venv
+# looked hs-uploader up on PyPI and failed (Firebat, 2026-12-25).  The first step
+# makes the venv on uv's Python 3.11 in /opt/uv/python, and remakes it when it
+# holds another version or none, so a host whose python3 is 3.13 never ends with
+# a venv that is half one and half the other.
 [build]
 steps = [
-    "python3 -m venv /opt/git/sigmond/chirp-recorder/venv",
-    "/opt/git/sigmond/chirp-recorder/venv/bin/pip install --upgrade pip setuptools wheel",
-    "/opt/git/sigmond/chirp-recorder/venv/bin/pip install -e /opt/git/sigmond/chirp-recorder",
+    'V=/opt/git/sigmond/chirp-recorder/venv; if ! "$V/bin/python3" -c "import sys; sys.exit(sys.version_info[:2] != (3, 11))" 2>/dev/null; then UV_PYTHON_INSTALL_DIR=/opt/uv/python uv venv "$V" --python 3.11 --seed --clear --quiet; fi',
+    "UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_PROJECT_ENVIRONMENT=/opt/git/sigmond/chirp-recorder/venv uv sync --project /opt/git/sigmond/chirp-recorder --frozen --no-dev --quiet",
+    "if [ -d /opt/git/sigmond/sigmond ]; then uv pip install --quiet --python /opt/git/sigmond/chirp-recorder/venv/bin/python3 -e /opt/git/sigmond/sigmond; fi",
 ]
 produces = [
     "/opt/git/sigmond/chirp-recorder/venv/bin/chirp-recorder",
