@@ -54,6 +54,8 @@ from __future__ import annotations
 import collections
 import dataclasses
 import logging
+import math
+import os
 import queue
 import threading
 import time
@@ -73,6 +75,35 @@ _MASK = 0xFFFFFFFF
 _MOD = 2**32
 CLIENT_ID = "chirp-recorder"
 F32LE = 4
+F16LE = 6
+# CHIRP_IQ_ENCODING=f16: radiod's F16 output is a plain cast, and at gain 0 these
+# channels sit far below float16's normal range (hf-timestd measured RMS -73 to
+# -112 dB re 1.0 on the same radiods, where a plain cast keeps only 43-73 dB of
+# signal-to-rounding).  So the channel is asked for x4096 (+72.25 dB) of gain,
+# the scale hf-timestd's F16 archive uses (73.5 dB on every channel), and each
+# packet is divided by 4096 on arrival: everything downstream sees the samples
+# it sees with F32, at half the multicast.
+F16_SCALE = 4096
+
+
+@dataclass(frozen=True)
+class IqWire:
+    """What the channel is asked for on the wire, and how to undo it."""
+    encoding: int
+    gain_db: float
+    scale: float      # multiply each received sample by this
+
+
+def iq_wire_from_env(env=None) -> IqWire:
+    """F32 at unit gain (the default), or F16 with the x4096 gain undone on arrival."""
+    env = os.environ if env is None else env
+    raw = str(env.get("CHIRP_IQ_ENCODING", "")).strip().lower()
+    if raw in ("", "f32", "f32le", "float"):
+        return IqWire(F32LE, 0.0, 1.0)
+    if raw in ("f16", "f16le"):
+        return IqWire(F16LE, 20.0 * math.log10(F16_SCALE), 1.0 / F16_SCALE)
+    log.warning("CHIRP_IQ_ENCODING=%r is not f16 or f32; using f32", raw)
+    return IqWire(F32LE, 0.0, 1.0)
 
 
 def _s32(x: int) -> int:
@@ -270,6 +301,7 @@ class RawChannelSource:
                  anchor_reader: Optional[Callable] = None):
         self.plan = plan
         self.rate = int(plan.sample_rate_hz)
+        self._iq = iq_wire_from_env()              # CHIRP_IQ_ENCODING: f32 (default) or f16
         self.n = int(round(interval_s * self.rate))
         if self.n <= 0:
             raise ValueError("interval_s must hold at least one sample")
@@ -417,6 +449,8 @@ class RawChannelSource:
         arr = np.asarray(samples, dtype=np.complex64)
         if arr.size == 0:
             return
+        if self._iq.scale != 1.0:
+            arr = arr * np.complex64(self._iq.scale)
         if not np.all(np.isfinite(arr)):
             arr = np.where(np.isfinite(arr), arr, np.complex64(0))
         self._last_packet_t = self._clock()
@@ -862,8 +896,8 @@ class RawChannelSource:
             freq, low, high = d.start_hz, d.low_hz, d.high_hz
         self._ensure_kwargs = dict(
             frequency_hz=freq, preset="iq",
-            sample_rate=self.rate, encoding=F32LE,
-            agc_enable=0, gain=0.0, low_edge=low, high_edge=high)
+            sample_rate=self.rate, encoding=self._iq.encoding,
+            agc_enable=0, gain=self._iq.gain_db, low_edge=low, high_edge=high)
         if self._lifetime:
             self._ensure_kwargs["lifetime"] = int(self._lifetime)
         try:
