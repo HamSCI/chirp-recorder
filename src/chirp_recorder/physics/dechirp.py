@@ -59,7 +59,6 @@ class DechirpResult:
     """One coherent processing interval's dechirped range-Doppler output.
 
     Fields:
-        range_doppler: complex M×N array — Doppler bins × range bins.
         range_spectrum: complex M×N array — *pre-slow-time-FFT* range
             spectrum (matched-filter output per sweep, per range bin).
             One column ``range_spectrum[:, raw_bin]`` is the slow-time
@@ -83,7 +82,6 @@ class DechirpResult:
             the case where embedded zeros pollute the MAD scale and
             mask their own outlier status.
     """
-    range_doppler: np.ndarray
     range_spectrum: np.ndarray
     range_axis_km: np.ndarray
     doppler_axis_hz: np.ndarray
@@ -91,6 +89,16 @@ class DechirpResult:
     sample_rate_hz: float
     n_sweeps_rejected: int = 0
     bad_sweep_mask: Optional[np.ndarray] = None
+
+    @property
+    def range_doppler(self) -> np.ndarray:
+        """Complex M×N array — Doppler bins × range bins.
+
+        The FFT along slow time runs here, on each read: the recorder itself
+        needs only the energy per range bin, which :func:`range_profile` takes
+        from ``range_spectrum``.  Rejected sweeps are zero in it.
+        """
+        return np.fft.fftshift(_fft.fft(self.range_spectrum, axis=0), axes=0)
 
 
 def make_replica(
@@ -286,11 +294,6 @@ def dechirp(
         # detect them anew via MAD-on-intensity.
         range_spectrum[bad_sweep_mask, :] = 0
 
-    # FFT along the slow-time axis → Doppler resolution per range bin.
-    # Computed AFTER the sweep rejection so dropped sweeps don't
-    # contribute to range_doppler (which range_profile sums across).
-    range_doppler = np.fft.fftshift(_fft.fft(range_spectrum, axis=0), axes=0)
-
     # Convert FFT bin → group range.  rx · conj(replica) leaves a tone at
     # beat_freq = -κ · τ, so τ = -beat_freq / κ.  A down-chirp (κ < 0) puts
     # positive delays at positive beat frequencies, an up-chirp (κ > 0) at
@@ -304,7 +307,6 @@ def dechirp(
     )
 
     return DechirpResult(
-        range_doppler=range_doppler,
         range_spectrum=range_spectrum,
         range_axis_km=range_axis_km,
         doppler_axis_hz=doppler_axis_hz,
@@ -330,7 +332,10 @@ def range_profile(result: DechirpResult) -> np.ndarray:
     about twice the old dB figure; the default threshold moved from 5 to
     10 dB to match (config.PHYSICS_DEFAULTS).
     """
-    return (np.abs(result.range_doppler) ** 2).sum(axis=0).astype(np.float32)
+    # The energy per range bin across the sweeps, times M: Parseval, no FFT.
+    f = np.ascontiguousarray(result.range_spectrum).view(np.float32)
+    s = np.einsum("ij,ij->j", f, f).astype(np.float64)
+    return ((s[0::2] + s[1::2]) * f.shape[0]).astype(np.float32)
 
 
 def positive_range_window(

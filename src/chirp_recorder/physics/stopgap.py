@@ -10,6 +10,7 @@ physics failure logs one warning per CPI and never stops the caller.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ import numpy as np
 
 from chirp_recorder import __version__
 from chirp_recorder.config import PHYSICS_DEFAULTS, ConfigError
+from chirp_recorder.core.detect import rotate_rows
 from chirp_recorder.core.catalogue import Transmitter
 from chirp_recorder.core.channels import ChannelPlan
 from chirp_recorder.core.source import Interval
@@ -184,13 +186,13 @@ class PhysicsStopgap:
         paths: list[Path] = []
         spots: list[dict] = []
         failures: list[str] = []
-        n = np.arange(samples.size)
         fs = float(self.plan.sample_rate_hz)
+        row = math.gcd(samples.size, int(fs))   # one second when the CPI holds whole seconds
 
         def one(pipe, shift_hz):
             x = samples
             if shift_hz:
-                x = (samples * np.exp(-2j * np.pi * shift_hz * n / fs)).astype(np.complex64)
+                x = rotate_rows(samples.reshape(-1, row), shift_hz, fs).reshape(-1)
             return pipe.process_cpi(x, start, cpi_start_ns=start_ns)
 
         # Each pipeline keeps its own state (clutter mask, writer), so they can

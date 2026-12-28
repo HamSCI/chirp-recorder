@@ -251,18 +251,21 @@ def test_ordinary_doppler_is_not_ambiguous(synth):
 
 
 def test_rederiving_the_delay_stays_small_in_memory():
-    # at 192 kS/s, 0.5 s period, 30 s: the interval is 92 MB as complex128;
-    # the Doppler-removed profile must not hold more than 50 MB beyond it
+    # at 192 kS/s, 0.5 s period, 30 s: the Doppler-removed output is kept (46 MB
+    # as complex64), and what it takes to make it must stay under 30 MB more
     import tracemalloc
 
-    from chirp_recorder.core.detect import _derotated_profile
+    from chirp_recorder.core.detect import _derotated_output
     rng = np.random.default_rng(1)
-    sweeps = (rng.standard_normal((60, 96_000)) + 1j * rng.standard_normal((60, 96_000)))
+    sweeps = (rng.standard_normal((60, 96_000))
+              + 1j * rng.standard_normal((60, 96_000))).astype(np.complex64)
+    _derotated_output(sweeps[:2], WF_13_4875, 192_000, 0.2)     # plans and caches
     tracemalloc.start()
-    _derotated_profile(sweeps, WF_13_4875, 192_000, 0.2)
+    out = _derotated_output(sweeps, WF_13_4875, 192_000, 0.2)
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
-    assert peak < 50e6, peak
+    assert out.dtype == np.complex64
+    assert peak < out.nbytes + 30e6, peak
 
 
 def test_step_doppler_does_not_couple_into_the_raw_delay(synth):
@@ -489,4 +492,5 @@ def test_replica_caches_stay_small():
     from chirp_recorder.core import detect as D
     assert D._template.cache_info().maxsize <= 64
     assert C._response.cache_info().maxsize <= 64
-    assert not hasattr(D._template_response, "cache_info")     # it never hit
+    assert not hasattr(D._template_response, "cache_info")     # shared within one interval only
+    assert D._turn.cache_info().maxsize <= 8
