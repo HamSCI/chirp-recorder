@@ -23,7 +23,7 @@ from functools import lru_cache
 from typing import Optional
 
 import numpy as np
-from hamsci_dsp.chirp.clean import clean, matched_profile
+from hamsci_dsp.chirp.clean import clean
 from hamsci_dsp.chirp.screen import split_null_rates
 from hamsci_dsp.chirp.clean import tag_ladder
 from hamsci_dsp.chirp.waveform import GateFit, fit_gate, gated, replica, samples_per_period
@@ -103,14 +103,31 @@ class GroupResult:
     overlap_flagged: int = 0     # kept arrivals whose delay sigma understates the error
 
 
-def _mix(samples, shift_hz: float, fs: float) -> np.ndarray:
-    """Move the group's centre to zero, n counted from the first sample.
+@lru_cache(maxsize=8)       # 1 MB each at 128 kS/s; a Doppler does not recur after its interval
+def _turn(hz: float, fs: float, n: int) -> np.ndarray:
+    out = np.exp(-2j * np.pi * hz * np.arange(n) / fs).astype(np.complex64)
+    out.setflags(write=False)
+    return out
 
-    Stays complex128: the phase 2*pi*f*n/fs reaches ~1e6 rad on an interval,
-    and float32 would hold it to ~0.1 rad (test_mixer_stays_double_precision).
-    """
-    x = np.asarray(samples).astype(np.complex128)
-    return x * np.exp(-2j * np.pi * shift_hz * np.arange(x.size) / fs)
+
+def rotate_rows(rows: np.ndarray, hz: float, fs: float, first: int = 0) -> np.ndarray:
+    """rows * exp(-2j pi hz k / fs) in complex64; ``first`` is the interval's
+    row that rows[0] is, and k counts from the interval's first sample.
+
+    The phase 2*pi*f*k/fs reaches ~1e6 rad on an interval, which float32 would
+    hold to ~0.1 rad.  It splits into one double-precision value per row,
+    reduced to one turn before it is rounded, and one shared row of n samples
+    (test_mixer_keeps_its_phase)."""
+    m, n = rows.shape
+    turns = (hz * n / fs * np.arange(first, first + m)) % 1.0
+    out = rows * _turn(float(hz), float(fs), n)
+    out *= np.exp(-2j * np.pi * turns).astype(np.complex64)[:, None]
+    return out
+
+
+def matched_profile(sweeps, wf, fs) -> np.ndarray:
+    """hamsci-dsp's matched_profile through core/fft.py."""
+    return _power(_mf_output(_fft.fft(np.asarray(sweeps), axis=1), wf, fs))
 
 
 @lru_cache(maxsize=64)
@@ -133,7 +150,11 @@ def _mf_output(X, wf, fs, half=None) -> np.ndarray:
 
 def _power(R) -> np.ndarray:
     """Mean power over the sweeps, per lag, in float64."""
-    return np.mean(np.abs(R) ** 2, axis=0, dtype=np.float64)
+    if R.dtype != np.complex64:
+        return np.mean(np.abs(R) ** 2, axis=0, dtype=np.float64)
+    f = np.ascontiguousarray(R).view(np.float32)
+    s = np.einsum("ij,ij->j", f, f).astype(np.float64)      # re^2 and im^2, no root
+    return (s[0::2] + s[1::2]) / R.shape[0]
 
 
 def _null_levels(X, wf, fs) -> list:
@@ -194,21 +215,18 @@ def _doppler(v: np.ndarray, period_s: float):
     return rate, rate / (2 * np.pi), float(np.angle(z)), coherence, sigma_hz
 
 
-def _derotated_profile(sweeps, wf, fs, dop_hz):
-    """Mean matched profile of the interval with ``dop_hz`` removed.
+def _derotated_output(sweeps, wf, fs, dop_hz):
+    """The interval's matched-filter output with ``dop_hz`` removed.
 
-    Works block by block so the temporaries stay a few MB, whatever the rate.
-    The phase uses n counted from the interval's first sample.
+    Works block by block, so only the output itself is interval-sized.
     """
     m, n = sweeps.shape
     step = max(1, _CHUNK_SAMPLES // n)
-    acc = np.zeros(n)
+    out = np.empty((m, n), np.complex64)
     for a in range(0, m, step):
-        blk = sweeps[a:a + step]
-        idx = np.arange(a * n, (a + blk.shape[0]) * n)
-        rot = np.exp(-2j * np.pi * dop_hz * idx / fs).reshape(blk.shape)
-        acc += _power(_mf_output(_fft.fft(blk * rot, axis=1), wf, fs)) * blk.shape[0]
-    return acc / m
+        blk = rotate_rows(sweeps[a:a + step], dop_hz, fs, first=a)
+        out[a:a + step] = _mf_output(_fft.fft(blk, axis=1), wf, fs)
+    return out
 
 
 @lru_cache(maxsize=64)      # whole sweeps (2 MB at 128 kS/s), shared within one interval only
@@ -221,11 +239,11 @@ def _template(wf, fs, tau_s):
 def _fine_power(sweeps, wf, fs, cols, dop_hz, R=None):
     """Mean power over the sweeps of the complex matched-filter output on
     ``cols``, zero-padded REFINE_UPSAMPLE times (band-limited interpolation).
-    With no Doppler to remove, ``R`` (the interval's plain matched-filter
-    output) serves the window instead of a fresh pass over the sweeps."""
+    ``R``, the matched-filter output with ``dop_hz`` already removed, serves
+    the window instead of a fresh pass over the sweeps."""
     m, n = sweeps.shape
     W, up = cols.size, REFINE_UPSAMPLE
-    if R is not None and not dop_hz:
+    if R is not None:
         win = R[:, cols]
     else:
         win = np.empty((m, W), complex)
@@ -281,13 +299,21 @@ def _refined_tau(sweeps, wf, fs, tau_s, dop_hz, others=(), R=None):
     return (((i0 - W // 2) + jj / up) / fs) % wf.period_s
 
 
-def _amplitudes(profile, comps, wf, fs) -> list:
+def _amplitudes(profile, comps, wf, fs, response=None) -> list:
     """CLEAN's joint fit of every component's peak power (profile units)."""
     if not comps:
         return []
     sig = np.asarray(profile, float) - float(np.median(profile))
-    A = np.stack([_template_response(wf, fs, c.tau_s) for c in comps], axis=1)
+    response = response or _responses(wf, fs)
+    A = np.stack([response(c.tau_s) for c in comps], axis=1)
     return [float(a) for a in np.linalg.lstsq(A, sig, rcond=None)[0]]
+
+
+def _responses(wf, fs):
+    """_template_response for one profile, each delay worked out once: clean and
+    _amplitudes ask for the same ones.  It goes when the caller is done, because
+    a delay does not recur between intervals."""
+    return lru_cache(maxsize=None)(lambda tau_s: _template_response(wf, fs, tau_s))
 
 
 def _template_response(wf, fs, tau_s):
@@ -335,8 +361,11 @@ def _doppler_free_tau(sweeps, wf, fs, tau_raw_s, dop_hz):
     result against tau0 (_clip_correction).
     """
     P = wf.period_s
-    prof = _derotated_profile(sweeps, wf, fs, dop_hz)
-    comps, _ = clean(prof, wf, fs, floor_db=FLOOR_DB, max_comp=MAX_COMPONENTS)
+    Rd = _derotated_output(sweeps, wf, fs, dop_hz)
+    prof = _power(Rd)
+    response = _responses(wf, fs)
+    comps, _ = clean(prof, wf, fs, floor_db=FLOOR_DB, max_comp=MAX_COMPONENTS,
+                     response=response)
     comps = tag_ladder(comps, wf)
 
     def dist(a, b):
@@ -346,8 +375,8 @@ def _doppler_free_tau(sweeps, wf, fs, tau_raw_s, dop_hz):
     near = [c for c in comps if dist(c.tau_s, tau_raw_s) <= radius]
     best = min(near, key=lambda c: dist(c.tau_s, tau_raw_s), default=None)
     coarse = best.tau_s if best is not None else tau_raw_s
-    others = _others(comps, _amplitudes(prof, comps, wf, fs), best) if best is not None else ()
-    return _refined_tau(sweeps, wf, fs, coarse, dop_hz, others=others)
+    others = _others(comps, _amplitudes(prof, comps, wf, fs, response), best) if best is not None else ()
+    return _refined_tau(sweeps, wf, fs, coarse, dop_hz, others=others, R=Rd)
 
 
 @lru_cache(maxsize=8)
@@ -494,7 +523,8 @@ def detect_group(samples: np.ndarray, *, fs: int, channel_centre_hz: float,
     m = len(samples) // n
     if m == 0:
         return GroupResult(group, 0, float("nan"), float("nan"), None, [], {})
-    sweeps = _mix(np.asarray(samples)[: m * n], wf.centre_hz - channel_centre_hz, fs).reshape(m, n)
+    sweeps = rotate_rows(np.asarray(samples, dtype=np.complex64)[: m * n].reshape(m, n),
+                         wf.centre_hz - channel_centre_hz, fs)
 
     X = _fft.fft(sweeps, axis=1)       # once per interval: every pass without Doppler reads it
     R = _mf_output(X, wf, fs)          # the plain matched-filter output
@@ -509,9 +539,11 @@ def detect_group(samples: np.ndarray, *, fs: int, channel_centre_hz: float,
     null_max = float(max(nulls))
     null_med = float(np.median(nulls))
 
-    comps, _ = clean(profile, wf, fs, floor_db=FLOOR_DB, max_comp=MAX_COMPONENTS)
+    response = _responses(wf, fs)
+    comps, _ = clean(profile, wf, fs, floor_db=FLOOR_DB, max_comp=MAX_COMPONENTS,
+                     response=response)
     comps = tag_ladder(comps, wf)
-    amps = _amplitudes(profile, comps, wf, fs)
+    amps = _amplitudes(profile, comps, wf, fs, response)
 
     rejected: dict = {}
     arrivals = []

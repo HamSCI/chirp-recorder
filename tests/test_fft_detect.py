@@ -95,18 +95,23 @@ def test_spectrum_helpers_match_hamsci_dsp(synth):
             assert abs(D._half_band_db(X, WF, fs, tau) - half_band_db(sweeps, WF, fs, tau)) < 1e-9
 
 
-def test_mixer_stays_double_precision():
-    """Why detect_group mixes in complex128: a complex64 mixer on a 30 s
-    192 kS/s interval, 25 kHz off centre, carries ~0.4 rad of phase error by
-    its end (float32 holds 2*pi*f*n/fs to 24 bits only), which would smear the
-    slow-time phase and the Doppler fit."""
-    fs, shift, m = 192_000, 25_100.0, 30
+def test_mixer_keeps_its_phase():
+    """A plain complex64 mixer on a 30 s 192 kS/s interval, 25 kHz off centre,
+    carries ~0.4 rad of phase error by its end (float32 holds 2*pi*f*n/fs to
+    24 bits only), which would smear the slow-time phase and the Doppler fit.
+    rotate_rows also works in complex64, and must not."""
+    fs, shift, m = 192_000, 25_100.3, 30
     k = np.arange(m * fs)
     ref = np.exp(-2j * np.pi * shift * k / fs)
     single = np.exp((-2j * np.pi * shift * k.astype(np.float32) / np.float32(fs)).astype(np.complex64))
     err = np.abs(np.angle(single * np.conj(ref)))
     assert err[-fs:].max() > 0.05          # single precision would hurt here
-    assert D._mix(np.ones(m * fs, np.complex64), shift, fs).dtype == np.complex128
+    ones = np.ones((m, fs), np.complex64)
+    got = D.rotate_rows(ones, shift, fs)
+    assert got.dtype == np.complex64
+    assert np.abs(got.reshape(-1) - ref).max() < 1e-6
+    # an interval taken in blocks is the interval taken whole
+    assert np.array_equal(D.rotate_rows(ones[12:], shift, fs, first=12), got[12:])
 
 
 @needs_fftw
@@ -143,12 +148,18 @@ def _cpi(fs=64_000, seconds=20, seed=4):
 
 @pytest.mark.parametrize("name", ["numpy", pytest.param("fftw", marks=needs_fftw)])
 def test_dechirp_routes_through_fft_module(name):
-    from chirp_recorder.physics.dechirp import dechirp
+    from chirp_recorder.physics.dechirp import dechirp, range_profile
     x, fs = _cpi(seconds=4)
     F.counts().clear()
     with F.using(name):
-        dechirp(x, sample_rate_hz=fs, sweep_rate_hz_per_s=-25_733.913, sweep_repetition_hz=1.0)
-    assert F.counts()[("fft", (4, fs), 1)] == 1 and F.counts()[("fft", (4, fs), 0)] == 1
+        got = dechirp(x, sample_rate_hz=fs, sweep_rate_hz_per_s=-25_733.913, sweep_repetition_hz=1.0)
+        range_profile(got)
+        assert F.counts()[("fft", (4, fs), 1)] == 1
+        assert F.counts()[("fft", (4, fs), 0)] == 0      # the profile needs no slow-time FFT
+        rd = got.range_doppler
+        assert F.counts()[("fft", (4, fs), 0)] == 1      # it runs when somebody asks
+    energy = (np.abs(rd) ** 2).sum(axis=0)
+    assert np.allclose(range_profile(got), energy, rtol=1e-4)
 
 
 @needs_fftw
